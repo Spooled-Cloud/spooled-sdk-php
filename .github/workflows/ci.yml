@@ -90,7 +90,8 @@ jobs:
 
       # Without the extension the tests that need it are skipped, not failed.
       - name: Check that the extensions are there
-        run: php -r 'exit(extension_loaded("grpc") && extension_loaded("protobuf") ? 0 : 1);'
+        run: |
+          php -r 'exit(extension_loaded("grpc") && extension_loaded("protobuf") ? 0 : 1);'
 
       # By path: a group that no test carries runs nothing and passes.
       - name: Run gRPC tests
