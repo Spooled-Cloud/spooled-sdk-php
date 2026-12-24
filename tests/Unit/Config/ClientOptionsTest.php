@@ -202,4 +202,23 @@ final class ClientOptionsTest extends TestCase
         $this->assertFalse($options->hasApiKey());
         $this->assertFalse($options->hasAccessToken());
     }
+
+    #[Test]
+    public function a_derived_ws_url_follows_a_new_base_url(): void
+    {
+        $derived = new ClientOptions(apiKey: 'k');
+        $this->assertSame('wss://staging.test', $derived->with(['baseUrl' => 'https://staging.test'])->wsUrl);
+
+        $explicit = new ClientOptions(apiKey: 'k', wsUrl: 'wss://ws.test');
+        $this->assertSame('wss://ws.test', $explicit->with(['baseUrl' => 'https://staging.test'])->wsUrl);
+    }
+
+    #[Test]
+    public function whitespace_around_the_base_url_is_trimmed(): void
+    {
+        $options = new ClientOptions(baseUrl: " https://api.example.com\n");
+
+        $this->assertSame('https://api.example.com', $options->baseUrl);
+        $this->assertSame('wss://api.example.com', $options->wsUrl);
+    }
 }

@@ -13,16 +13,22 @@ $job = $client->jobs->create([
 
     // Optional
     'priority' => 5,                    // -100 to 100 (default: 0)
-    'maxRetries' => 3,                  // Retry attempts (default: 3)
-    'timeoutSeconds' => 300,            // Job timeout (default: 300)
-    'scheduledAt' => new DateTime(),    // Delay execution
+    'maxRetries' => 3,                  // Retry attempts (default: the queue's, else 3)
+    'timeoutSeconds' => 300,            // Job timeout (default: the queue's, else 300)
+    'scheduledAt' => new DateTimeImmutable('+1 hour'), // Delay execution (or an RFC 3339 string)
+    'expiresAt' => new DateTimeImmutable('+1 day'),    // Drop the job if it has not started by then
+    'parentJobId' => 'job_id',          // Wait until this job has completed
     'idempotencyKey' => 'unique-key',   // Prevent duplicates
-    'tags' => ['env' => 'prod'],        // Metadata tags
+    'tags' => ['env' => 'prod'],        // For filtering; any JSON
 ]);
 
 echo "Job ID: {$job->id}\n";
 echo $job->created ? "new\n" : "idempotent hit\n";
 ```
+
+A job has no `metadata` and no list of `dependencies`; the API ignores both, and the
+SDK reports them as deprecated. Use `payload` or `tags`, and `parentJobId` or a
+workflow. An empty PHP array is sent as `[]`; pass `new stdClass()` for `{}`.
 
 ### Create and Get (returns full job)
 
@@ -43,7 +49,7 @@ $result = $client->jobs->list([
     'q' => 'invoice',                   // Optional: id prefix, or text in the queue name / payload.job_type
     'jobType' => 'send-email',          // Optional: exact payload.job_type
     'createdAfter' => new DateTimeImmutable('-1 day'), // Optional: RFC 3339 string or DateTimeInterface
-    'createdBefore' => '2026-10-12T00:00:00Z',         // Optional: created before this instant
+    'createdBefore' => new DateTimeImmutable('now'),         // Optional: created before this instant
     'tag' => 'billing',                 // Optional: a single tag
     'limit' => 10,                      // Pagination limit (1-100, default 50)
     'offset' => 0,                      // Pagination offset
@@ -98,14 +104,15 @@ This calls `DELETE /jobs/{id}`. Only pending or scheduled jobs can be cancelled;
 ### Retry Job
 
 ```php
-$newJob = $client->jobs->retry('job_id');
-echo "New Job ID: {$newJob->id}\n";
+$job = $client->jobs->retry('job_id'); // the same job, back in its queue
+echo "{$job->id} is {$job->status}\n";
 ```
 
 ### Boost Priority
 
 ```php
-$client->jobs->boostPriority('job_id', 10); // Add 10 to priority
+$result = $client->jobs->boostPriority('job_id', 10); // Set the priority to 10
+echo "{$result['oldPriority']} -> {$result['newPriority']}\n";
 ```
 
 ### Get Statistics
@@ -127,18 +134,38 @@ $result = $client->jobs->bulkEnqueue([
         ['payload' => ['n' => 1]],
         ['payload' => ['n' => 2], 'priority' => 10],
         ['payload' => ['n' => 3], 'maxRetries' => 5],
+        ['payload' => ['n' => 4], 'scheduledAt' => new DateTimeImmutable('+1 hour')],
     ],
+    // Optional, for jobs that do not say otherwise:
+    'defaultPriority' => 0,
+    'defaultMaxRetries' => 3,
+    'defaultTimeoutSeconds' => 300,
 ]);
 // $result->succeeded: entries with index, jobId, and created
-// $result->successCount: 3
+// $result->failed: entries with index and error (and mayExist, see below)
+// $result->successCount: 4
 // $result->failureCount: 0
 ```
+
+A job takes `payload`, `priority`, `idempotencyKey`, `scheduledAt`, `maxRetries` and
+`timeoutSeconds`. The API knows the last two only for a whole batch, so jobs that
+differ in them are sent in one request per combination. For `tags`, `expiresAt` or a
+parent job use `create()`.
+
+All of these requests are checked before the first one leaves. If a later one fails all
+the same (a rate limit, a lost connection), `bulkEnqueue()` returns the jobs that were
+created in `$result->succeeded` and the others in `$result->failed`. Send only those
+again. An entry with `'mayExist' => true` belongs to a request whose answer was lost: its
+job may have been created, so give such jobs an `idempotencyKey` if they must not run
+twice. When nothing was created, the error is thrown.
 
 ### Batch Status
 
 ```php
-$statuses = $client->jobs->batchStatus(['job_1', 'job_2', 'job_3']);
-// ['job_1' => 'completed', 'job_2' => 'processing', 'job_3' => 'pending']
+$result = $client->jobs->batchStatus(['job_1', 'job_2', 'job_3']); // at most 100 ids
+foreach ($result->statuses as $job) {
+    echo "{$job->id}: {$job->status}\n"; // unknown ids are left out
+}
 ```
 
 ### Claim Jobs (for workers)
@@ -169,8 +196,9 @@ $client->jobs->complete('job_id', [
 it the API answers 422 (`ValidationError`, ``Field `lease_id` is required``).
 
 `complete`, `fail` and `heartbeat` are retried on network errors, timeouts and 5xx
-(bounded by the client's `RetryConfig`); they are fenced by the lease. A retry of a
-`complete` whose first attempt landed is answered with `409 Job is already completed`.
+(bounded by the client's `RetryConfig`); they are fenced by the lease. When the answer to
+the first attempt was lost and the job turns out to be completed, `complete` succeeds;
+any other `409` is a `ConflictError`.
 
 ### Fail Job
 
@@ -182,9 +210,8 @@ $client->jobs->fail('job_id', [
 ]);
 ```
 
-The API rejects an empty error or one over 2048 characters, so the SDK sends
-`Job failed` for an empty one and cuts a longer one to 2048 characters (never in
-the middle of a multi-byte character).
+The SDK sends `Job failed` for an empty error, cuts a longer one to 2048 characters
+(never in the middle of a multi-byte character) and removes NUL characters.
 
 ### Heartbeat
 
@@ -271,7 +298,7 @@ and are always 0 (deprecated, kept for compatibility).
 ### Pause Queue
 
 ```php
-$client->queues->pause('my-queue', 'Maintenance window');
+$client->queues->pause('my-queue', ['reason' => 'Maintenance window']);
 ```
 
 ### Resume Queue
@@ -314,9 +341,11 @@ $schedule = $client->schedules->get('schedule_id');
 ```php
 $client->schedules->update('schedule_id', [
     'cronExpression' => '0 0 8 * * *',
-    'enabled' => false,
+    'enabled' => false, // or 'paused' => true, or 'isActive' => false
 ]);
 ```
+
+The queue of a schedule cannot be changed.
 
 ### Delete Schedule
 
@@ -335,14 +364,17 @@ $client->schedules->resume('schedule_id');
 
 ```php
 $result = $client->schedules->trigger('schedule_id');
-echo "Job ID: {$result->jobId}\n";
+echo "Job ID: {$result['jobId']}\n";
 ```
 
 ### Get History
 
 ```php
-$runs = $client->schedules->history('schedule_id', ['limit' => 10]);
-// Up to 10 executions
+$runs = $client->schedules->history('schedule_id', ['limit' => 10]); // newest first, at most 500
+foreach ($runs as $run) {
+    // $run->duration in seconds, null until the run has finished
+    echo "{$run->executedAt} {$run->status} {$run->jobId} {$run->jobStatus}\n";
+}
 ```
 
 ---
@@ -490,7 +522,7 @@ echo "Success: " . ($result->success ? 'yes' : 'no') . "\n";
 ### Get Deliveries
 
 ```php
-$deliveries = $client->webhooks->getDeliveries('webhook_id', ['limit' => 50]);
+$deliveries = $client->webhooks->getDeliveries('webhook_id'); // the newest 100
 ```
 
 Delivery history is retained, not permanent. Rows are removed once they pass the plan's history retention window - free 1 day, starter 7 days, pro 30 days, enterprise 90 days - and only the newest 100 deliveries per webhook are readable. Copy anything you need to keep into your own store.
@@ -553,7 +585,7 @@ An id owned by a different organization is rejected with `HTTP 409` (`ConflictEr
 
 ```php
 $client->workers->heartbeat('worker_id', [
-    'currentJobs' => 5,
+    'currentJobs' => 5, // default 0
     'status' => 'healthy',
 ]);
 ```
@@ -571,8 +603,9 @@ $client->workers->deregister('worker_id');
 ### List Keys
 
 ```php
-$keys = $client->apiKeys->list();
-// Keys are masked (only last 4 chars shown)
+$keys = $client->apiKeys->list(['limit' => 100, 'offset' => 0]); // at most 100, newest first
+$keys->hasMore; // from the API's X-Has-More header
+// The keys themselves are never shown again: $key->key is null here.
 ```
 
 `$key->lastUsedAt` is coarse: the API writes it at most once per key per five minutes, not once per request, so it can be up to five minutes behind. It answers "has this key been used lately", not "did that request just happen" - rotation tooling should allow a margin wider than the write interval before treating a key as unused.
@@ -601,6 +634,23 @@ $client->apiKeys->update('key_id', [
 
 ```php
 $client->apiKeys->revoke('key_id');
+```
+
+### Regenerate Key
+
+Creates a key with the same name, queues, rate limit and expiry, then deletes the old one:
+
+```php
+use Spooled\Errors\KeyRotationError;
+
+try {
+    $newKey = $client->apiKeys->regenerate('key_id');
+} catch (KeyRotationError $e) {
+    // The new key exists, but the old one could not be deleted and still works.
+    $newKey = $e->getNewKey();
+    // Revoke 'key_id' again later.
+}
+// IMPORTANT: $newKey->key is only shown once!
 ```
 
 ---
@@ -649,6 +699,15 @@ $slug = $client->organizations->generateSlug('My Company Name');
 echo "Slug: {$slug}\n";
 ```
 
+### Verify the Billing Email
+
+```php
+$state = $client->organizations->startBillingEmailVerification(); // sends a 6-digit code
+if ($state['status'] === 'code_sent') {
+    $state = $client->organizations->verifyBillingEmail($code);   // status 'verified'
+}
+```
+
 ---
 
 ## Billing
@@ -669,6 +728,13 @@ $portal = $client->billing->createPortal([
 // Redirect user to $portal->url
 ```
 
+### Create Checkout Session
+
+```php
+$checkout = $client->billing->createCheckout(['plan' => 'starter']); // or 'pro'
+// Redirect user to $checkout['url']
+```
+
 ---
 
 ## Authentication
@@ -676,6 +742,9 @@ $portal = $client->billing->createPortal([
 ### Login with API Key
 
 ```php
+use Spooled\Config\ClientOptions;
+use Spooled\SpooledClient;
+
 $result = $client->auth->login('sp_live_...');
 // $result->accessToken
 // $result->refreshToken
@@ -684,6 +753,16 @@ $result = $client->auth->login('sp_live_...');
 $jwtClient = new SpooledClient(
     new ClientOptions(accessToken: $result->accessToken)
 );
+```
+
+### Login with an Emailed Code
+
+```php
+$client->auth->emailStart('you@example.com');
+// On a server with Cloudflare Turnstile, pass the widget's answer too:
+// $client->auth->emailStart('you@example.com', $turnstileToken);
+
+$result = $client->auth->emailVerify('you@example.com', $code);
 ```
 
 ### Validate Token
@@ -774,6 +853,12 @@ These are the service's own operator-level metrics, not per-tenant metrics: Spoo
 
 Requires `adminKey` in client config.
 
+Only the methods below use the admin key. The other methods of `$client->admin`
+(`listJobs()`, `getJob()`, `cancelJob()`, `listWorkers()`, `getWorker()`,
+`deregisterWorker()`, `listQueues()`, `purgeQueue()`, `listSchedules()`,
+`listWorkflows()`) call the ordinary routes and act on the organization of the
+client's own API key.
+
 ### List Organizations
 
 ```php
@@ -797,6 +882,32 @@ $client->admin->updateOrganization('org_id', [
 ]);
 ```
 
+The name cannot be changed here. Custom limits replace the ones set before; an empty
+array resets the organization to the limits of its plan:
+
+```php
+$client->admin->setOrganizationLimits('org_id', ['maxActiveJobs' => 5000]);
+$client->admin->setOrganizationLimits('org_id', []);
+```
+
+### Create Organization
+
+```php
+$result = $client->admin->createOrganization([
+    'name' => 'My Company',
+    'slug' => 'my-company',
+    'planTier' => 'pro', // optional, default free
+]);
+// $result->organization, $result->apiKey->key (only shown once!)
+```
+
+### Reset Usage Counters, List Plans
+
+```php
+$client->admin->resetUsage('org_id');
+$plans = $client->admin->listPlans(); // one array of limits per tier
+```
+
 ### Get Admin Stats
 
 ```php
@@ -806,10 +917,11 @@ $stats = $client->admin->getStats();
 ### Create API Key for Organization
 
 ```php
-$result = $client->admin->createApiKey([
-    'organizationId' => 'org_id',
+$apiKey = $client->admin->createApiKey('org_id', [
     'name' => 'Admin-created key',
+    'queues' => ['reports.*'], // optional, default all
 ]);
+// $apiKey->key is only shown once!
 ```
 
 ---

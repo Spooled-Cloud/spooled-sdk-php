@@ -4,9 +4,10 @@ declare(strict_types=1);
 
 namespace Spooled\Util;
 
+use GuzzleHttp\Exception\TransferException;
 use Spooled\Config\CircuitBreakerConfig;
 use Spooled\Errors\CircuitBreakerOpenError;
-use Spooled\Errors\RateLimitError;
+use Spooled\Errors\NetworkError;
 use Spooled\Errors\SpooledError;
 use Throwable;
 
@@ -133,8 +134,7 @@ final class CircuitBreaker
 
             return $result;
         } catch (Throwable $e) {
-            // Only record failure for transport/server errors, not client errors
-            if ($this->isRetryableError($e)) {
+            if ($this->isOutage($e)) {
                 $this->recordFailure();
             }
 
@@ -217,33 +217,24 @@ final class CircuitBreaker
     }
 
     /**
-     * Check if an error should trigger the circuit breaker.
+     * Whether an error says that the API or the way to it is down: no answer, a
+     * timeout, 408 or 5xx.
+     *
+     * A 429 is not: the API works and asks this client to slow down (or the
+     * account is at a plan limit). Counting it let a burst of enqueues block
+     * every other call for the open window. Neither is an exception raised in
+     * this process before anything was sent.
      */
-    private function isRetryableError(Throwable $e): bool
+    private function isOutage(Throwable $e): bool
     {
-        // SpooledError exposes the HTTP status via the public $statusCode
-        // property (0 when there is no HTTP response, e.g. network/timeout).
-        $status = $e instanceof SpooledError ? $e->statusCode : ($e->getCode() ?: null);
-
-        if ($status !== null) {
-            // A plan-limit 429 is the account hitting its cap, not the service
-            // misbehaving. Counting it would open the breaker on enqueue quota
-            // errors and then block acks (complete/fail) for the open window.
-            if ($e instanceof RateLimitError && $e->isQuotaExceeded()) {
-                return false;
-            }
-
-            // 429 (rate limit) should trigger the circuit breaker.
-            if ($status === 429) {
-                return true;
-            }
-
-            // Other 4xx are client errors: don't trip or count against the breaker.
-            if ($status >= 400 && $status < 500) {
-                return false;
-            }
+        if ($e instanceof NetworkError) {
+            return $e->getPrevious() === null || $e->getPrevious() instanceof TransferException;
         }
 
-        return true;
+        // SpooledError exposes the HTTP status via the public $statusCode
+        // property (0 when there is no HTTP response, e.g. a timeout).
+        $status = $e instanceof SpooledError ? $e->statusCode : (int) $e->getCode();
+
+        return $status <= 0 || $status === 408 || $status >= 500;
     }
 }

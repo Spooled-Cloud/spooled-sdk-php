@@ -11,6 +11,7 @@ use Spooled\Types\OrganizationList;
 use Spooled\Types\OrganizationMember;
 use Spooled\Types\OrganizationUsage;
 use Spooled\Types\WebhookToken;
+use Spooled\Util\PathSegment;
 
 /**
  * Organizations resource for managing organizations.
@@ -35,6 +36,8 @@ final class OrganizationsResource extends BaseResource
     /**
      * List organizations.
      *
+     * The API has no filters or paging here: `$params` change nothing.
+     *
      * @param array<string, mixed> $params
      */
     public function list(array $params = []): OrganizationList
@@ -49,9 +52,9 @@ final class OrganizationsResource extends BaseResource
      */
     public function get(string $orgId): Organization
     {
-        $response = $this->httpClient->get("organizations/{$orgId}");
+        $response = $this->httpClient->get('organizations/' . PathSegment::id($orgId, 'organization id'));
 
-        return Organization::fromArray($response);
+        return Organization::fromArray(self::requireOne($response, 'id'));
     }
 
     /**
@@ -61,9 +64,9 @@ final class OrganizationsResource extends BaseResource
      */
     public function update(string $orgId, array $params): Organization
     {
-        $response = $this->httpClient->put("organizations/{$orgId}", $params);
+        $response = $this->httpClient->put('organizations/' . PathSegment::id($orgId, 'organization id'), $params);
 
-        return Organization::fromArray($response);
+        return Organization::fromArray(self::requireOne($response, 'id'));
     }
 
     /**
@@ -71,7 +74,7 @@ final class OrganizationsResource extends BaseResource
      */
     public function delete(string $orgId): void
     {
-        $this->httpClient->delete("organizations/{$orgId}");
+        $this->deleteRow('organizations/' . PathSegment::id($orgId, 'organization id'));
     }
 
     /**
@@ -91,7 +94,7 @@ final class OrganizationsResource extends BaseResource
      */
     public function getMembers(string $orgId): array
     {
-        $response = $this->httpClient->get("organizations/{$orgId}/members");
+        $response = $this->httpClient->get('organizations/' . PathSegment::id($orgId, 'organization id') . '/members');
         $members = $response['members'] ?? $response ?? [];
 
         if (!is_array($members) || (isset($members['id']))) {
@@ -177,6 +180,38 @@ final class OrganizationsResource extends BaseResource
     }
 
     /**
+     * Send a 6-digit code to the organization's billing email.
+     *
+     * @return array{status: string, emailSentTo: ?string} `status` is `code_sent`, or `verified` when nothing is left to do
+     */
+    public function startBillingEmailVerification(): array
+    {
+        return self::billingEmailState($this->httpClient->post('organizations/billing-email/verification'));
+    }
+
+    /**
+     * Confirm the billing email with the code that was sent to it.
+     *
+     * @return array{status: string, emailSentTo: ?string} `status` is `verified`
+     */
+    public function verifyBillingEmail(string $code): array
+    {
+        return self::billingEmailState($this->httpClient->post('organizations/billing-email/verify', ['code' => $code]));
+    }
+
+    /**
+     * @param array<string, mixed> $response
+     * @return array{status: string, emailSentTo: ?string}
+     */
+    private static function billingEmailState(array $response): array
+    {
+        return [
+            'status' => (string) ($response['status'] ?? ''),
+            'emailSentTo' => isset($response['emailSentTo']) ? (string) $response['emailSentTo'] : null,
+        ];
+    }
+
+    /**
      * Invite a member to an organization.
      *
      * Members are API keys; there are no user accounts to invite and no
@@ -207,7 +242,7 @@ final class OrganizationsResource extends BaseResource
     public function removeMember(string $orgId, string $memberId): void
     {
         unset($orgId);
-        $this->httpClient->delete("api-keys/{$memberId}");
+        $this->deleteRow('api-keys/' . PathSegment::id($memberId, 'member id'));
     }
 
     /**

@@ -32,7 +32,7 @@ final class Timestamp
         if ($value instanceof DateTimeInterface) {
             return $value->getTimestamp();
         }
-        if (is_int($value) || is_float($value) || (is_string($value) && is_numeric($value))) {
+        if (is_numeric($value)) {
             return (int) $value;
         }
 

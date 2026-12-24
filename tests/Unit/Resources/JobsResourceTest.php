@@ -25,7 +25,7 @@ final class JobsResourceTest extends TestCase
     #[Test]
     public function create_reads_id_and_created_not_a_full_job(): void
     {
-        $httpClient = $this->createMock(HttpClient::class);
+        $httpClient = $this->createStub(HttpClient::class);
         $httpClient->method('post')->willReturn([
             'id' => 'job_1',
             'created' => false,
@@ -74,7 +74,7 @@ final class JobsResourceTest extends TestCase
      */
     private function recordingHttpClient(array &$calls, array $response = ['success' => true]): HttpClient
     {
-        $httpClient = $this->createMock(HttpClient::class);
+        $httpClient = $this->createStub(HttpClient::class);
         $httpClient->method('post')->willReturnCallback(
             function (string $path, ?array $body = null, array $query = [], array $headers = [], bool $skipApiPrefix = false, bool $forceRetry = false) use (&$calls, $response): array {
                 $calls[] = [$path, $body, $forceRetry];
@@ -140,6 +140,11 @@ final class JobsResourceTest extends TestCase
     public function failure_text_helper_handles_exact_boundaries(): void
     {
         $this->assertSame(str_repeat('a', 2048), FailureText::coerce(str_repeat('a', 2048)));
+        // White space of any kind is nothing to the API, which refuses an empty text.
+        $this->assertSame(FailureText::DEFAULT_MESSAGE, FailureText::coerce("\u{A0}\u{2003}\x0C\n"));
+        $this->assertTrue(FailureText::isStoredAs("\u{3000}boom: a\u{A0}b\x0C\u{A0}", "boom: a\u{A0}b"));
+        $this->assertFalse(FailureText::isStoredAs('boom', 'bang'));
+        $this->assertFalse(FailureText::isStoredAs('boom', null));
         $this->assertSame(str_repeat('a', 2048), FailureText::coerce(str_repeat('a', 2049)));
         $this->assertSame('Job failed', FailureText::coerce(null));
     }
@@ -198,7 +203,7 @@ final class JobsResourceTest extends TestCase
     public function dlq_list_maps_queue_and_keeps_an_explicit_queue_name(): void
     {
         $seen = [];
-        $httpClient = $this->createMock(HttpClient::class);
+        $httpClient = $this->createStub(HttpClient::class);
         $httpClient->method('get')->willReturnCallback(function (string $path, array $query = []) use (&$seen): array {
             $seen[] = [$path, $query];
 
@@ -305,7 +310,7 @@ final class JobsResourceTest extends TestCase
     #[Test]
     public function list_remembers_the_requested_limit(): void
     {
-        $httpClient = $this->createMock(HttpClient::class);
+        $httpClient = $this->createStub(HttpClient::class);
         $httpClient->method('get')->willReturnOnConsecutiveCalls($this->rows(20), $this->rows(20), $this->rows(7));
 
         $jobs = new JobsResource($httpClient);

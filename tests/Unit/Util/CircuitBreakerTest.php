@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace Spooled\Tests\Unit\Util;
 
+use GuzzleHttp\Exception\ConnectException;
+use GuzzleHttp\Psr7\Request;
+use LogicException;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\TestCase;
@@ -12,7 +15,9 @@ use Spooled\Config\CircuitBreakerConfig;
 use Spooled\Errors\CircuitBreakerOpenError;
 use Spooled\Errors\NetworkError;
 use Spooled\Errors\RateLimitError;
+use Spooled\Errors\ServerError;
 use Spooled\Errors\SpooledError;
+use Spooled\Errors\TimeoutError;
 use Spooled\Errors\ValidationError;
 use Spooled\Util\CircuitBreaker;
 
@@ -175,20 +180,30 @@ final class CircuitBreakerTest extends TestCase
     }
 
     #[Test]
-    public function it_counts_429_rate_limit_as_a_failure(): void
+    public function it_counts_only_an_api_that_cannot_be_reached_or_fails(): void
     {
-        $config = new CircuitBreakerConfig(enabled: true, failureThreshold: 3);
-        $cb = new CircuitBreaker($config);
+        $outside = new ConnectException('cURL error 7', new Request('GET', 'http://api.test'));
+        foreach ([
+            [new RateLimitError('slow down', retryAfter: 1.0), 0],
+            [new RateLimitError('limit reached', 'QUOTA_EXCEEDED'), 0],
+            [new SpooledError('moved', 301, 'REDIRECT'), 0],
+            [new SpooledError('a login page', 200, 'INVALID_RESPONSE'), 0],
+            [new NetworkError('Unexpected error', new LogicException('a bug in this process')), 0],
+            [new NetworkError('Connection failed', $outside), 1],
+            [new TimeoutError(), 1],
+            [new SpooledError('Request timeout', 408), 1],
+            [new ServerError('down', 503), 1],
+        ] as [$error, $counted]) {
+            $cb = new CircuitBreaker(new CircuitBreakerConfig(failureThreshold: 3));
 
-        try {
-            $cb->execute(function (): void {
-                throw new RateLimitError('Too many requests');
-            });
-        } catch (RateLimitError) {
-            // Expected
+            try {
+                $cb->execute(static fn () => throw $error);
+            } catch (SpooledError) {
+                // Expected
+            }
+
+            $this->assertSame($counted, $cb->getFailureCount(), $error::class . ' ' . $error->getMessage());
         }
-
-        $this->assertSame(1, $cb->getFailureCount());
     }
 
     #[Test]

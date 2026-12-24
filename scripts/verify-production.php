@@ -11,12 +11,17 @@ declare(strict_types=1);
  *
  * Usage:
  *   php scripts/verify-production.php
+ *
+ * It asks for the API key and the address of the API; there is no default
+ * address. The worker step needs the pcntl and posix extensions.
  */
 
 require_once __DIR__ . '/../vendor/autoload.php';
 
 use Spooled\Config\ClientOptions;
+use Spooled\Errors\SpooledError;
 use Spooled\SpooledClient;
+use Spooled\Worker\JobContext;
 use Spooled\Worker\SpooledWorker;
 use Spooled\Worker\WorkerConfig;
 
@@ -56,7 +61,11 @@ if (empty($apiKey)) {
     exit(1);
 }
 
-$baseUrl = prompt('Enter base URL', 'https://api.spooled.cloud');
+$baseUrl = prompt('Enter base URL (for example https://api.spooled.cloud)');
+if (empty($baseUrl)) {
+    fwrite(STDERR, "Error: base URL is required\n");
+    exit(1);
+}
 
 echo "\n";
 
@@ -86,25 +95,17 @@ try {
 echo 'Validating API key... ';
 
 try {
-    $validation = $client->auth->validate();
-    if ($validation->valid) {
-        echo "✅ Valid\n";
-    } else {
+    // Logging in exchanges the key for a token; a wrong key is a 401.
+    $token = $client->auth->login($apiKey)->accessToken;
+    $validation = $client->auth->validate($token);
+    if (!$validation->valid) {
         echo "❌ Invalid\n";
         exit(1);
     }
-} catch (\Throwable $e) {
+    echo "✅ Valid, organization {$validation->organizationId}\n";
+} catch (SpooledError $e) {
     echo "❌ Failed: {$e->getMessage()}\n";
     exit(1);
-}
-
-echo 'Getting user info... ';
-
-try {
-    $me = $client->auth->me();
-    echo "✅ {$me->organizationId}\n";
-} catch (\Throwable $e) {
-    echo "❌ Failed: {$e->getMessage()}\n";
 }
 
 echo "\n";
@@ -148,38 +149,29 @@ echo "\n";
 echo "Step 4: Test Worker\n";
 echo "-------------------\n";
 
-if (confirm('Run worker test? (will process the test job)')) {
-    echo "Starting worker for 10 seconds...\n";
+if (!function_exists('pcntl_fork') || !function_exists('posix_kill')) {
+    echo "Skipped: the worker needs the pcntl and posix extensions.\n";
+} elseif (confirm('Run worker test? (will process the test job)')) {
+    echo "Starting worker for at most 10 seconds...\n";
 
-    $worker = new SpooledWorker($client, new WorkerConfig(
-        queues: [$testQueue],
-        concurrency: 1,
-        pollInterval: 500,
-    ));
+    $worker = new SpooledWorker($client, new WorkerConfig(queueName: $testQueue, pollInterval: 500));
+    $worker->process(static fn (JobContext $ctx): array => ['verified' => true]);
 
     $processed = false;
-    $worker->on('job:completed', function () use (&$processed): void {
+    $worker->on('job:completed', function () use (&$processed, $worker): void {
         $processed = true;
         echo "  ✅ Job processed!\n";
+        $worker->stop();
+    });
+    $worker->on('error', function (array $data): void {
+        echo "  ❌ {$data['error']->getMessage()}\n";
     });
 
-    // Run worker in background with timeout
-    $startTime = time();
-    $timeout = 10;
-
-    while (!$processed && (time() - $startTime) < $timeout) {
-        try {
-            $job = $client->jobs->claim([$testQueue], ['workerId' => 'verify-worker']);
-            if ($job !== null) {
-                echo "  Processing job {$job->id}...\n";
-                $client->jobs->complete($job->id, ['verified' => true]);
-                $processed = true;
-            }
-        } catch (\Throwable $e) {
-            // Ignore
-        }
-        usleep(500000); // 500ms
-    }
+    pcntl_async_signals(true);
+    pcntl_signal(SIGALRM, fn () => $worker->stop());
+    pcntl_alarm(10);
+    $worker->start(); // blocks until stop()
+    pcntl_alarm(0);
 
     if (!$processed) {
         echo "  ⚠️  No jobs processed (job may have been processed already)\n";
@@ -209,9 +201,9 @@ if (confirm('Create test webhook?', false)) {
             echo 'Testing webhook... ';
 
             try {
-                $delivery = $client->webhooks->test($webhook->id);
-                echo "✅ Test delivery sent\n";
-            } catch (\Throwable $e) {
+                $probe = $client->webhooks->test($webhook->id);
+                echo $probe->success ? "✅ Answered HTTP {$probe->statusCode}\n" : "❌ Failed: {$probe->error}\n";
+            } catch (SpooledError $e) {
                 echo "❌ Failed: {$e->getMessage()}\n";
             }
 

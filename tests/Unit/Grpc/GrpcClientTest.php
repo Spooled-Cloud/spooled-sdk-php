@@ -218,8 +218,6 @@ final class GrpcClientTest extends TestCase
         $this->assertNull($options->apiKey);
     }
 
-    #[RequiresPhpExtension('grpc')]
-    #[RequiresPhpExtension('protobuf')]
     public function testQueueOperationsSerializeLeaseAndDurationFields(): void
     {
         $transport = new RecordingGrpcQueueClient();
@@ -279,8 +277,6 @@ final class GrpcClientTest extends TestCase
         $this->assertSame(2_500_000, $transport->options['renew']['timeout']);
     }
 
-    #[RequiresPhpExtension('grpc')]
-    #[RequiresPhpExtension('protobuf')]
     public function testFailRetriesByDefaultAndOnlyAnExplicitFalseDeadLetters(): void
     {
         // An unset proto3 bool is false, and retry=false sends the job straight
@@ -300,8 +296,6 @@ final class GrpcClientTest extends TestCase
         $this->assertTrue($transport->requests['fail']->getRetry());
     }
 
-    #[RequiresPhpExtension('grpc')]
-    #[RequiresPhpExtension('protobuf')]
     public function testWorkerRegisterSerializesTypeAndVersion(): void
     {
         $transport = new RecordingGrpcWorkerClient();

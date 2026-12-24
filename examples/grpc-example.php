@@ -9,9 +9,12 @@ declare(strict_types=1);
  * - ext-grpc (pecl install grpc)
  * - ext-protobuf (pecl install protobuf)
  * (the grpc/grpc and google/protobuf Composer packages come with the SDK)
+ *
+ * Besides API_KEY and BASE_URL, set GRPC_ADDRESS (localhost:50051, or
+ * grpc.spooled.cloud:443 for the hosted service).
  */
 
-require_once __DIR__ . '/../vendor/autoload.php';
+require_once __DIR__ . '/bootstrap.php';
 
 use Spooled\SpooledClient;
 use Spooled\Config\ClientOptions;
@@ -27,9 +30,9 @@ if (!SpooledGrpcClient::isAvailable()) {
 
 // Method 1: Create gRPC client via main client
 $client = new SpooledClient(new ClientOptions(
-    apiKey: getenv('API_KEY') ?: 'your-api-key',
-    baseUrl: getenv('BASE_URL') ?: 'https://api.spooled.cloud',
-    grpcAddress: getenv('GRPC_ADDRESS') ?: 'grpc.spooled.cloud:443',
+    apiKey: apiKey(),
+    baseUrl: baseUrl(),
+    grpcAddress: $address = setting('GRPC_ADDRESS', 'localhost:50051 (or grpc.spooled.cloud:443)'),
 ));
 
 try {
@@ -37,10 +40,10 @@ try {
     $grpc = $client->grpc();
 
     // Wait for connection
-    $grpc->waitForReady();
+    $grpc->waitForReady(new DateTimeImmutable('+10 seconds'));
     echo "gRPC connected!\n";
 
-    // Enqueue via gRPC (faster than REST for high throughput)
+    // Enqueue via gRPC
     $result = $grpc->queue->enqueue([
         'queueName' => 'grpc-test-queue',
         'payload' => [
@@ -72,9 +75,10 @@ try {
 echo "\n--- Standalone gRPC client ---\n";
 
 $grpcClient = new SpooledGrpcClient(new GrpcOptions(
-    address: getenv('GRPC_ADDRESS') ?: 'grpc.spooled.cloud:443',
-    apiKey: getenv('API_KEY') ?: 'your-api-key',
-    secure: true,
+    address: $address,
+    apiKey: apiKey(),
+    // TLS everywhere but on this machine.
+    secure: preg_match('/^(localhost|127\.0\.0\.1|\[::1\]):/', $address) !== 1,
 ));
 
 try {
@@ -83,8 +87,7 @@ try {
     // Register a worker via gRPC
     $worker = $grpcClient->workers->register([
         'queueName' => 'grpc-test-queue',
-        'hostname' => gethostname(),
-        'concurrency' => 5,
+        'hostname' => gethostname() ?: 'php-worker',
     ]);
 
     echo "Registered worker via gRPC: {$worker['workerId']}\n";
@@ -93,7 +96,7 @@ try {
     $heartbeat = $grpcClient->workers->heartbeat([
         'workerId' => $worker['workerId'],
         'currentJobs' => 0,
-        'status' => 'idle',
+        'status' => 'healthy',
     ]);
 
     echo "Heartbeat acknowledged: " . ($heartbeat['acknowledged'] ? 'yes' : 'no') . "\n";
@@ -107,6 +110,7 @@ try {
 
 } catch (\Throwable $e) {
     echo "Error: {$e->getMessage()}\n";
+    exit(1);
 } finally {
     $grpcClient->close();
 }

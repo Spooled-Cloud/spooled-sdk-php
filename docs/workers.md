@@ -1,6 +1,6 @@
 # Workers Guide
 
-This guide documents `SpooledWorker` in Spooled PHP SDK 1.7.0.
+This guide documents `SpooledWorker` in Spooled PHP SDK 1.8.0.
 
 ## Runtime Requirements
 
@@ -46,13 +46,13 @@ $config = new WorkerConfig(
     queueName: 'emails',
     concurrency: 5,           // advertised capacity only: handlers run one at a time
     pollInterval: 1000,       // milliseconds
-    leaseDuration: 60,        // seconds
+    leaseDuration: 60,        // seconds, 5 to 3600
     heartbeatFraction: 0.5,   // renew after 50% of the lease; must be > 0 and < 1
     shutdownTimeout: 30000,   // milliseconds the running handler may take after stop()
     heartbeatInterval: 15000, // worker heartbeat, milliseconds (also sent while a handler runs)
     hostname: gethostname() ?: 'php-worker',
     workerType: 'php',
-    // version defaults to Spooled\Version::VERSION (1.7.0)
+    // version defaults to Spooled\Version::VERSION (1.8.0)
     metadata: ['environment' => 'production'],
     workerId: getenv('SPOOLED_WORKER_ID') ?: null, // null: server-generated (see Worker Identity)
 );
@@ -85,11 +85,19 @@ For every claimed job, the worker:
 
 A stale fencing token is rejected by the server (`409 LEASE_EXPIRED`), so a worker must not cache or substitute lease IDs.
 
+### Acknowledging Through an Outage
+
+When the API cannot be reached as a job ends (a restart, a deploy, a dropped connection), the worker keeps sending `complete` or `fail` until the API answers, for at most one `leaseDuration`; after that the lease is over and the job belongs to the server again. After `stop()`, `shutdownTimeout` bounds this too. Pick a `leaseDuration` longer than the outages you want to survive.
+
+The pauses between two rounds grow from 1 to 30 seconds, and the worker goes on sending its own heartbeat. If the API accepts that heartbeat and itself still answers the acknowledgement of this one job with a 5xx after a minute, the worker emits `error` and goes on with the next job; the job runs again when its lease ends.
+
+If the API had recorded the call and only its answer was lost, the job counts as completed (or failed) as usual. `error` is emitted only when the API refused the call or never answered in time.
+
 ## Timeouts
 
 A claimed job carries `timeout_seconds`. When a handler runs longer, the worker aborts it, emits `job:timeout`, and fails the job with `Job timeout exceeded` (a `timeout_seconds` of 0 means no deadline). The lease is not extended forever for a hung handler: the renewal child stops renewing shortly after the deadline.
 
-The abort is a `SIGALRM` that raises `Spooled\Worker\JobTimeoutError` inside your handler. It extends `Error`, not `Exception`, so a `catch (\Exception)` in the handler cannot swallow it; do not catch `\Throwable` without re-throwing. A handler blocked inside a single native call (`curl_exec` without `CURLOPT_TIMEOUT`, a blocking socket read) only sees the signal once that call returns, so give such calls their own timeouts. The worker reserves `SIGALRM` / `pcntl_alarm()` while a handler runs.
+The abort is a `SIGALRM` that raises `Spooled\Worker\JobTimeoutError` inside your handler. It extends `Error`, not `Exception`, so a `catch (\Exception)` in the handler cannot swallow it; do not catch `\Throwable` without re-throwing. A handler that swallows it gains nothing: the job is failed with `Job timeout exceeded` whatever the handler returns afterwards, and a handler that is still running one `leaseDuration` later is aborted again. The same holds for the shutdown timeout. A handler blocked inside a single native call (`curl_exec` without `CURLOPT_TIMEOUT`, a blocking socket read) only sees the signal once that call returns, so give such calls their own timeouts. The worker reserves `SIGALRM` / `pcntl_alarm()` while a handler runs.
 
 ## Job Context
 
@@ -102,7 +110,6 @@ $worker->process(function (JobContext $ctx): array {
     $ctx->payload;
     $ctx->retryCount;
     $ctx->maxRetries;
-    $ctx->metadata;
 
     $value = $ctx->get('key', 'default');
     $isRetry = $ctx->isRetry();
@@ -121,7 +128,8 @@ The value the handler returns is stored as the job's `result`.
 
 - An array or object is stored as that JSON value. Keys are sent as written.
 - A string, integer, float, or bool is stored as that JSON value. It is not wrapped in `{"result": ...}`.
-- `null` is stored as SQL NULL.
+- When the handler returns nothing (or `null`), the value it gave to `$ctx->setResult()` is stored, or SQL NULL if it gave none. A returned value wins over `setResult()`.
+- NUL characters are removed from strings and keys: the API's database cannot store them.
 - A value `json_encode` cannot represent (`NAN`, `INF`, a resource, invalid UTF-8) fails the job. The failure text starts with `Job result cannot be JSON-encoded`.
 
 A handler that returns `"done"` is stored as `"done"`. Earlier releases wrapped a non-array return as `{"result": "done"}`; read `result` itself, not `result.result`. Arrays and objects are unchanged.

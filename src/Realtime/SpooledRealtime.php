@@ -100,9 +100,15 @@ final class SpooledRealtime
      *
      * This call BLOCKS: it opens the connection and dispatches events to the
      * callback until stop() is called (from the callback or a signal handler),
-     * so code after it runs only then. To watch several queues or jobs on one
-     * connection, chain the subscriptions on sse() and then call its blocking
-     * listen() (or on ws(), then connect()).
+     * so code after it runs only then. Lost connections are re-established; a
+     * refused credential, or a queue the API key may not see, is thrown.
+     * The event is `['name' => 'job.completed', 'data' => ['job_id' => ...], ...]`
+     * on both transports. Compare `name`, not `type`: over WebSocket that is still
+     * `JobCompleted` (deprecated: from the next major version on `type` is the same
+     * as `name`). The WebSocket also delivers the API's `ping` every 30 seconds.
+     *
+     * To watch several queues or jobs on one connection, chain the subscriptions
+     * on sse() and then call its blocking listen() (or on ws(), then connect()).
      *
      * @param callable(array<string, mixed>): void $callback
      */
@@ -111,7 +117,7 @@ final class SpooledRealtime
         // Prefer WebSocket if available, fall back to SSE
         if ($this->isWebSocketAvailable()) {
             $this->ws()
-                ->on('message', $callback)
+                ->on('message', self::asStreamEvents($callback))
                 ->connect();
         } else {
             $this->sse()
@@ -125,9 +131,15 @@ final class SpooledRealtime
      *
      * This call BLOCKS: it opens the connection and dispatches events to the
      * callback until stop() is called (from the callback or a signal handler),
-     * so code after it runs only then. To watch several queues or jobs on one
-     * connection, chain the subscriptions on sse() and then call its blocking
-     * listen() (or on ws(), then connect()).
+     * so code after it runs only then. Lost connections are re-established; a
+     * refused credential, or a queue the API key may not see, is thrown.
+     * The event is `['name' => 'job.completed', 'data' => ['job_id' => ...], ...]`
+     * on both transports. Compare `name`, not `type`: over WebSocket that is still
+     * `JobCompleted` (deprecated: from the next major version on `type` is the same
+     * as `name`). The WebSocket also delivers the API's `ping` every 30 seconds.
+     *
+     * To watch several queues or jobs on one connection, chain the subscriptions
+     * on sse() and then call its blocking listen() (or on ws(), then connect()).
      *
      * @param callable(array<string, mixed>): void $callback
      */
@@ -136,7 +148,7 @@ final class SpooledRealtime
         if ($this->isWebSocketAvailable()) {
             $this->ws()
                 ->subscribeToJob($jobId)
-                ->on('message', $callback)
+                ->on('message', self::asStreamEvents($callback, 'job_id', $jobId))
                 ->connect();
         } else {
             $this->sse()
@@ -150,9 +162,15 @@ final class SpooledRealtime
      *
      * This call BLOCKS: it opens the connection and dispatches events to the
      * callback until stop() is called (from the callback or a signal handler),
-     * so code after it runs only then. To watch several queues or jobs on one
-     * connection, chain the subscriptions on sse() and then call its blocking
-     * listen() (or on ws(), then connect()).
+     * so code after it runs only then. Lost connections are re-established; a
+     * refused credential, or a queue the API key may not see, is thrown.
+     * The event is `['name' => 'job.completed', 'data' => ['job_id' => ...], ...]`
+     * on both transports. Compare `name`, not `type`: over WebSocket that is still
+     * `JobCompleted` (deprecated: from the next major version on `type` is the same
+     * as `name`). The WebSocket also delivers the API's `ping` every 30 seconds.
+     *
+     * To watch several queues or jobs on one connection, chain the subscriptions
+     * on sse() and then call its blocking listen() (or on ws(), then connect()).
      *
      * @param callable(array<string, mixed>): void $callback
      */
@@ -161,13 +179,35 @@ final class SpooledRealtime
         if ($this->isWebSocketAvailable()) {
             $this->ws()
                 ->subscribeToQueue($queueName)
-                ->on('message', $callback)
+                ->on('message', self::asStreamEvents($callback, 'queue_name', $queueName))
                 ->connect();
         } else {
             $this->sse()
                 ->subscribeToQueue($queueName, $callback)
                 ->listen();
         }
+    }
+
+    /**
+     * Give a callback the events of the WebSocket in the shape of the SSE stream,
+     * and for one queue or job only its events. A ping belongs to none and always
+     * arrives, as before: a program may use it as its clock.
+     *
+     * @param callable(array<string, mixed>): void $callback
+     * @return callable(array<string, mixed>): void
+     */
+    private static function asStreamEvents(callable $callback, ?string $field = null, ?string $value = null): callable
+    {
+        return static function (array $message) use ($callback, $field, $value): void {
+            $event = WebSocketClient::toStreamEvent($message);
+            if ($field !== null
+                && !in_array($event['name'], ['ping', 'error'], true)
+                && ($event['data'][$field] ?? null) !== $value) {
+                return;
+            }
+
+            $callback($event);
+        };
     }
 
     /**

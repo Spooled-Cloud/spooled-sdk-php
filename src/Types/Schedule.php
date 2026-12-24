@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace Spooled\Types;
 
+use DateTimeImmutable;
+use Exception;
+
 /**
  * Represents a schedule.
  */
@@ -140,9 +143,12 @@ final readonly class ScheduleHistoryEntry
         public ?string $jobId,
         public ?string $error,
         public ?string $executedAt,
+        /** Seconds between `$executedAt` and `$completedAt`; null while the run is not finished. */
         public ?float $duration,
         /** `schedule_runs.completed_at`; null while a run is still pending. */
         public ?string $completedAt = null,
+        /** Status of the job this run created; null without a job, or once it was removed. */
+        public ?string $jobStatus = null,
     ) {
     }
 
@@ -153,6 +159,11 @@ final readonly class ScheduleHistoryEntry
      */
     public static function fromArray(array $data): self
     {
+        $startedAt = $data['executedAt'] ?? $data['startedAt'] ?? $data['started_at'] ?? null;
+        $startedAt = $startedAt !== null ? (string) $startedAt : null;
+        $completedAt = $data['completedAt'] ?? $data['completed_at'] ?? null;
+        $completedAt = $completedAt !== null ? (string) $completedAt : null;
+
         return new self(
             id: (string) ($data['id'] ?? ''),
             scheduleId: (string) ($data['scheduleId'] ?? $data['schedule_id'] ?? ''),
@@ -162,12 +173,23 @@ final readonly class ScheduleHistoryEntry
             error: isset($data['errorMessage']) ? (string) $data['errorMessage']
                 : (isset($data['error_message']) ? (string) $data['error_message']
                 : (isset($data['error']) ? (string) $data['error'] : null)),
-            executedAt: isset($data['executedAt']) ? (string) $data['executedAt']
-                : (isset($data['startedAt']) ? (string) $data['startedAt']
-                : (isset($data['started_at']) ? (string) $data['started_at'] : null)),
-            duration: isset($data['duration']) ? (float) $data['duration'] : null,
-            completedAt: isset($data['completedAt']) ? (string) $data['completedAt']
-                : (isset($data['completed_at']) ? (string) $data['completed_at'] : null),
+            executedAt: $startedAt,
+            duration: isset($data['duration']) ? (float) $data['duration'] : self::secondsBetween($startedAt, $completedAt),
+            completedAt: $completedAt,
+            jobStatus: isset($data['jobStatus']) ? (string) $data['jobStatus'] : null,
         );
+    }
+
+    private static function secondsBetween(?string $start, ?string $end): ?float
+    {
+        if ($start === null || $end === null) {
+            return null;
+        }
+
+        try {
+            return max(0.0, (float) (new DateTimeImmutable($end))->format('U.u') - (float) (new DateTimeImmutable($start))->format('U.u'));
+        } catch (Exception) {
+            return null;
+        }
     }
 }

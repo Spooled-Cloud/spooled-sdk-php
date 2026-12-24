@@ -28,7 +28,7 @@ declare(strict_types=1);
 $projectRoot = dirname(__DIR__);
 $protoFile = getenv('SPOOLED_PROTO') ?: dirname($projectRoot) . '/spooled-backend/proto/spooled.proto';
 $outputDir = $projectRoot . '/src/Grpc/Stubs';
-$messagesOnly = in_array('--messages-only', array_slice($argv, 1), true);
+$messagesOnly = in_array('--messages-only', array_slice($_SERVER['argv'] ?? [], 1), true);
 
 /**
  * Locate an executable: an explicit override, else a PATH lookup that works on

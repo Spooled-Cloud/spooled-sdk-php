@@ -4,9 +4,12 @@ declare(strict_types=1);
 
 /**
  * Worker example for the Spooled PHP SDK.
+ *
+ * Handles one job at a time; start it several times for more. Needs the pcntl
+ * and posix extensions. Stop it with Ctrl+C.
  */
 
-require_once __DIR__ . '/../vendor/autoload.php';
+require_once __DIR__ . '/bootstrap.php';
 
 use Spooled\SpooledClient;
 use Spooled\Config\ClientOptions;
@@ -16,15 +19,15 @@ use Spooled\Worker\JobContext;
 
 // Create client
 $client = new SpooledClient(new ClientOptions(
-    apiKey: getenv('API_KEY') ?: 'your-api-key',
+    apiKey: apiKey(),
+    baseUrl: baseUrl(),
 ));
 
 // Create worker
 $worker = new SpooledWorker($client, new WorkerConfig(
     queueName: 'example-queue',
-    concurrency: 3,
     pollInterval: 1000,  // 1 second (ms)
-    heartbeatInterval: 30000,  // 30 seconds (ms)
+    leaseDuration: 30,   // seconds; renewed while the handler runs
     // Worker ids are global across all Spooled customers, so a fixed id such
     // as 'example-worker-01' may already be taken (409). Unset, the server
     // generates a unique one. To keep one id across restarts, set
@@ -48,6 +51,11 @@ $worker->on('job:completed', function (array $data): void {
 
 $worker->on('job:failed', function (array $data): void {
     echo "Job failed: {$data['jobId']} - {$data['error']}\n";
+});
+
+$worker->on('error', function (array $data): void {
+    // A poll that failed (the worker goes on), or a job that could not be acknowledged.
+    echo "Error: {$data['error']->getMessage()}\n";
 });
 
 $worker->on('stopped', function (array $data): void {
@@ -81,7 +89,7 @@ $worker->process(function (JobContext $ctx): array {
     }
 
     echo "Job {$ctx->jobId} processed successfully\n";
-    
+
     // Return result
     return [
         'processedAt' => date('c'),

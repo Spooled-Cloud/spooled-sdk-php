@@ -47,6 +47,9 @@ final readonly class ClientOptions
     /** @var array<string, string> */
     public array $headers;
 
+    /** The caller named no `wsUrl`: it follows `baseUrl`, also in with(). */
+    private bool $wsUrlDerived;
+
     public function __construct(
         ?string $apiKey = null,
         ?string $accessToken = null,
@@ -73,8 +76,9 @@ final readonly class ClientOptions
         $this->accessToken = self::trimCredential($accessToken);
         $this->refreshToken = self::trimCredential($refreshToken);
         $this->adminKey = self::trimCredential($adminKey);
-        $this->baseUrl = $baseUrl ?? self::DEFAULT_BASE_URL;
-        $this->wsUrl = $wsUrl ?? $this->deriveWsUrl($this->baseUrl);
+        $this->baseUrl = trim($baseUrl ?? self::DEFAULT_BASE_URL);
+        $this->wsUrlDerived = $wsUrl === null;
+        $this->wsUrl = $wsUrl !== null ? trim($wsUrl) : $this->deriveWsUrl($this->baseUrl);
         $this->grpcAddress = $grpcAddress;
         $this->connectTimeout = $connectTimeout ?? self::DEFAULT_CONNECT_TIMEOUT;
         $this->requestTimeout = $requestTimeout ?? self::DEFAULT_REQUEST_TIMEOUT;
@@ -103,7 +107,7 @@ final readonly class ClientOptions
      */
     private function deriveWsUrl(string $baseUrl): string
     {
-        return preg_replace('/^http/', 'ws', $baseUrl) ?? $baseUrl;
+        return preg_replace('/^http/i', 'ws', $baseUrl) ?? $baseUrl;
     }
 
     /**
@@ -169,7 +173,7 @@ final readonly class ClientOptions
             refreshToken: $values['refreshToken'] ?? $this->refreshToken,
             adminKey: $values['adminKey'] ?? $this->adminKey,
             baseUrl: $values['baseUrl'] ?? $this->baseUrl,
-            wsUrl: $values['wsUrl'] ?? $this->wsUrl,
+            wsUrl: $values['wsUrl'] ?? ($this->wsUrlDerived ? null : $this->wsUrl),
             grpcAddress: $values['grpcAddress'] ?? $this->grpcAddress,
             connectTimeout: $values['connectTimeout'] ?? $this->connectTimeout,
             requestTimeout: $values['requestTimeout'] ?? $this->requestTimeout,

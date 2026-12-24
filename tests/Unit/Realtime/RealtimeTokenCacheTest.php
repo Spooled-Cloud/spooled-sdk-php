@@ -350,7 +350,6 @@ final class RealtimeTokenCacheTest extends TestCase
     private function invokePrivate(object $object, string $method, array $args): mixed
     {
         $reflection = new ReflectionMethod($object, $method);
-        $reflection->setAccessible(true);
 
         return $reflection->invokeArgs($object, $args);
     }
@@ -358,14 +357,12 @@ final class RealtimeTokenCacheTest extends TestCase
     private function setPrivate(object $object, string $property, mixed $value): void
     {
         $reflection = new ReflectionProperty($object, $property);
-        $reflection->setAccessible(true);
         $reflection->setValue($object, $value);
     }
 
     private function getPrivate(object $object, string $property): mixed
     {
         $reflection = new ReflectionProperty($object, $property);
-        $reflection->setAccessible(true);
 
         return $reflection->getValue($object);
     }

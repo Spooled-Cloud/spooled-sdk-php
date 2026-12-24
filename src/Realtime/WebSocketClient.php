@@ -5,11 +5,14 @@ declare(strict_types=1);
 namespace Spooled\Realtime;
 
 use Closure;
+use GuzzleHttp\Psr7\Message;
 use JsonException;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 use ReflectionFunction;
 use RuntimeException;
+use Spooled\Errors\SpooledError;
+use Spooled\Util\BaseUrl;
 use Throwable;
 
 /**
@@ -45,20 +48,18 @@ final class WebSocketClient
     /**
      * A connection that lived this long (seconds) counts as healthy: only then
      * is the reconnect backoff reset. Resetting on every successful open meant
-     * a server that accepts and immediately closes was retried for as long as
-     * the process ran.
+     * a server that accepts and immediately closes was retried hot.
      */
     private const STABLE_CONNECTION_SECONDS = 30.0;
 
     /**
-     * Connections in a row that opened and then closed before
-     * {@see self::STABLE_CONNECTION_SECONDS} after which the client stops
-     * dialing. A server that accepts and then closes (close 1011, the event
-     * channel could not be opened) would otherwise loop forever. Connect
-     * failures (the server is down) do not count: an outage of any length
-     * keeps backing off and reconnects when the server is back.
+     * The API sends a ping event every 30 s. Without any message for this long
+     * (seconds) the connection is dead: a TCP connection that was cut silently
+     * never reports a close.
      */
-    private const MAX_RECONNECT_ATTEMPTS = 10;
+    private const IDLE_TIMEOUT_SECONDS = 90.0;
+
+    private const LIVENESS_CHECK_SECONDS = 10.0;
 
     /**
      * WebSocket close code 1008 (policy violation). The server uses it when the
@@ -66,6 +67,9 @@ final class WebSocketClient
      * token must not be presented again.
      */
     private const CLOSE_DO_NOT_REUSE_TOKEN = 1008;
+
+    private const TOKEN_REFUSED = 'WebSocket closed with 1008 or refused with HTTP 401 (token expired or authorization '
+        . 'revoked). The rejected access token will not be reused.';
 
     private readonly LoggerInterface $logger;
 
@@ -103,11 +107,11 @@ final class WebSocketClient
 
     private int $reconnectAttempts = 0;
 
-    /** Connections in a row that opened and then closed before they were stable. */
-    private int $unstableCloses = 0;
-
     /** When the current socket opened. Null while disconnected. */
     private ?float $connectedAt = null;
+
+    /** A socket has been open at least once: the address is right. */
+    private bool $wasConnected = false;
 
     /**
      * The access token actually placed on the last connection URL. Close 1008
@@ -144,6 +148,21 @@ final class WebSocketClient
     /** @var list<array{queue: ?string, jobId: ?string}> */
     private array $subscriptions = [];
 
+    /** A subscription for a queue or a job was made: from then on only matching events count. */
+    private bool $filtered = false;
+
+    /** Goes up with every connect() and disconnect(); what belongs to an older one is dropped. */
+    private int $generation = 0;
+
+    /** When the last message arrived on the current socket. */
+    private float $lastMessageAt = 0.0;
+
+    /** @var array<string, \React\EventLoop\TimerInterface> */
+    private array $timers = [];
+
+    /** Why the client stopped by itself. */
+    private ?Throwable $stopError = null;
+
     public function __construct(
         string $wsUrl,
         ?string $apiKey = null,
@@ -151,7 +170,7 @@ final class WebSocketClient
         ?LoggerInterface $logger = null,
         ?callable $tokenProvider = null,
     ) {
-        $this->wsUrl = rtrim($wsUrl, '/');
+        $this->wsUrl = BaseUrl::root($wsUrl);
         $this->apiKey = $apiKey;
         $this->accessToken = $accessToken;
         $this->logger = $logger ?? new NullLogger();
@@ -171,11 +190,13 @@ final class WebSocketClient
      *
      * Sends the backend's subscribe command ({cmd: 'subscribe', queue, job_id}).
      * The server does not send a subscribe acknowledgement, so this does not
-     * block waiting for one.
+     * block waiting for one. Several subscriptions add up. Without any, every
+     * event of the organization is delivered.
      */
     public function subscribe(?string $queue = null, ?string $jobId = null): self
     {
         $this->subscriptions[] = ['queue' => $queue, 'jobId' => $jobId];
+        $this->filtered = $this->filtered || $queue !== null || $jobId !== null;
 
         if ($this->connection !== null) {
             $this->sendSubscribe($queue, $jobId);
@@ -186,12 +207,18 @@ final class WebSocketClient
 
     /**
      * Unsubscribe from updates for a queue and/or a specific job.
+     *
+     * As on the server, a queue also ends the subscriptions for single jobs in
+     * it. Once a subscription was made, removing the last one means no events,
+     * not all of them.
      */
     public function unsubscribe(?string $queue = null, ?string $jobId = null): self
     {
         $this->subscriptions = array_values(array_filter(
             $this->subscriptions,
-            fn (array $sub): bool => !($sub['queue'] === $queue && $sub['jobId'] === $jobId),
+            static fn (array $sub): bool => $queue === null && $jobId === null
+                ? $sub['queue'] !== null || $sub['jobId'] !== null
+                : !(($queue === null || $sub['queue'] === $queue) && ($jobId === null || $sub['jobId'] === $jobId)),
         ));
 
         if ($this->connection !== null) {
@@ -230,7 +257,14 @@ final class WebSocketClient
     }
 
     /**
-     * Connect to the WebSocket server.
+     * Connect to the WebSocket server (blocking).
+     *
+     * Reconnects until disconnect() is called, also when the first attempt
+     * fails. Only a refusal by the API that another attempt cannot change ends
+     * it: a rejected token that cannot be replaced, a queue outside the key's
+     * scope, an unknown address, and a redirect before the first connection. That
+     * error goes to the `error` handler, and is thrown when none is registered. A
+     * status that a proxy sends while the API is away is an outage like any other.
      */
     public function connect(): void
     {
@@ -243,7 +277,17 @@ final class WebSocketClient
         // The /api/v1/ws endpoint only authenticates a JWT in ?token=. A raw
         // API key is not accepted there; it must first be exchanged for an
         // access token via POST /api/v1/auth/login.
-        if ($this->resolveAccessToken() === null) {
+        try {
+            $token = $this->resolveAccessToken();
+        } catch (SpooledError $e) {
+            if (!$e->isTemporary($this->wasConnected)) {
+                throw $e;
+            }
+            // The API is down just now: openConnection() asks again and backs off.
+            $token = '';
+        }
+
+        if ($token === null) {
             if ($this->rejectedTokens !== []) {
                 throw new RuntimeException(
                     'WebSocket authorization failed (close 1008). The rejected access token will not be reused.',
@@ -260,7 +304,10 @@ final class WebSocketClient
             );
         }
 
+        // Whatever is left of an earlier connect() ends here.
+        $this->dropConnection();
         $this->running = true;
+        $this->stopError = null;
 
         // Establish the connection, then run the event loop exactly once.
         // Reconnection re-establishes the connection on the already-running
@@ -268,6 +315,41 @@ final class WebSocketClient
         $this->openConnection();
 
         \React\EventLoop\Loop::get()->run();
+
+        // @phpstan-ignore-next-line Set by stopWith() while the loop ran
+        if ($this->stopError !== null && !isset($this->eventHandlers['error'])) {
+            throw $this->stopError;
+        }
+    }
+
+    /**
+     * End the current connection attempt, socket and timers, without events.
+     */
+    private function dropConnection(): void
+    {
+        $this->generation++;
+        foreach ($this->timers as $timer) {
+            \React\EventLoop\Loop::get()->cancelTimer($timer);
+        }
+        $this->timers = [];
+        $this->connectedAt = null;
+
+        $connection = $this->connection;
+        $this->connection = null;
+        if ($connection !== null) {
+            $connection->close();
+        }
+    }
+
+    /**
+     * Stop reconnecting for a reason that another attempt cannot change.
+     */
+    private function stopWith(Throwable $reason): void
+    {
+        $this->running = false;
+        $this->stopError = $reason;
+        $this->logger->error($reason->getMessage());
+        $this->emit('error', ['error' => $reason]);
     }
 
     /**
@@ -281,6 +363,13 @@ final class WebSocketClient
         } catch (Throwable $e) {
             // Minting a fresh token failed (network, rate limit): retry later
             // rather than letting the exception unwind the running event loop.
+            // A refused API key does not come back by itself.
+            if ($e instanceof SpooledError && !$e->isTemporary($this->wasConnected)) {
+                $this->stopWith($e);
+
+                return;
+            }
+
             $this->logger->error('WebSocket token unavailable', ['error' => $e->getMessage()]);
             $this->emit('error', ['error' => $e]);
 
@@ -295,12 +384,11 @@ final class WebSocketClient
         // handed back a token the server already rejected (or there was no
         // provider to mint one). Stop instead of reconnecting with nothing.
         if ($this->presentedToken === null) {
-            $this->running = false;
-            $message = $this->rejectedTokens !== []
-                ? 'WebSocket closed with 1008 (token expired or authorization revoked). The rejected access token will not be reused.'
-                : 'WebSocket authentication requires a JWT access token (?token=).';
-            $this->logger->error($message);
-            $this->emit('error', ['error' => new RuntimeException($message)]);
+            $this->stopWith(new RuntimeException(
+                $this->rejectedTokens !== []
+                    ? self::TOKEN_REFUSED
+                    : 'WebSocket authentication requires a JWT access token (?token=).',
+            ));
 
             return;
         }
@@ -311,8 +399,17 @@ final class WebSocketClient
         $loop = \React\EventLoop\Loop::get();
         $connector = new \Ratchet\Client\Connector($loop);
 
+        $generation = $this->generation;
+
         $connector($url)->then(
-            function (\Ratchet\Client\WebSocket $conn): void {
+            function (\Ratchet\Client\WebSocket $conn) use ($generation): void {
+                if ($generation !== $this->generation) {
+                    // disconnect() was called while this was being opened.
+                    $conn->close();
+
+                    return;
+                }
+
                 $this->connection = $conn;
                 $this->noteConnected();
                 $this->emit('connected', []);
@@ -322,34 +419,129 @@ final class WebSocketClient
                     $this->sendSubscribe($sub['queue'], $sub['jobId']);
                 }
 
-                $conn->on('message', function (\Ratchet\RFC6455\Messaging\MessageInterface $msg): void {
-                    $this->handleMessage((string) $msg);
+                $conn->on('message', function (\Ratchet\RFC6455\Messaging\MessageInterface $msg) use ($conn): void {
+                    if ($this->connection === $conn) {
+                        $this->handleMessage((string) $msg);
+                    }
                 });
+                $conn->on('ping', function (): void {
+                    $this->lastMessageAt = microtime(true);
+                });
+                $this->timers['liveness'] = \React\EventLoop\Loop::get()->addPeriodicTimer(
+                    self::LIVENESS_CHECK_SECONDS,
+                    fn () => $this->checkLiveness(),
+                );
 
                 // Explicitly nullable: an implicit nullable via `= null` is
                 // deprecated in PHP 8.4 and would become an error later.
-                $conn->on('close', function (?int $code = null, ?string $reason = null): void {
-                    $this->connection = null;
-                    $this->emit('disconnected', ['code' => $code, 'reason' => $reason]);
-
-                    if ($this->running) {
-                        $this->scheduleReconnect($code);
+                $conn->on('close', function (?int $code = null, ?string $reason = null) use ($conn): void {
+                    if ($this->connection === $conn) {
+                        $this->connectionEnded($code, $reason);
                     }
                 });
             },
-            function (Throwable $e): void {
-                $this->logger->error('WebSocket connection failed', ['error' => $e->getMessage()]);
-                $this->emit('error', ['error' => $e]);
-
-                if ($this->running) {
-                    $this->scheduleReconnect();
+            function (Throwable $e) use ($generation): void {
+                if ($generation === $this->generation) {
+                    $this->connectionRefused($e);
                 }
             },
         );
     }
 
     /**
-     * Disconnect from the WebSocket server.
+     * The open socket ended without disconnect().
+     */
+    private function connectionEnded(?int $code, ?string $reason): void
+    {
+        $this->connection = null;
+        $this->cancelTimer('liveness');
+        $this->emit('disconnected', ['code' => $code, 'reason' => $reason]);
+
+        if ($this->running) {
+            $this->scheduleReconnect($code);
+        }
+    }
+
+    /**
+     * The socket never opened. The connector reports an HTTP answer other than
+     * 101 as an exception with the answer as its message.
+     */
+    private function connectionRefused(Throwable $e): void
+    {
+        $refusal = $this->refusal($e->getMessage());
+        // A 401 of the API says the same as close 1008: this token is no longer good.
+        $tokenRefused = $refusal !== null && $refusal->statusCode === 401 && !$refusal->isForeignAnswer();
+        if ($refusal !== null && !$tokenRefused && !$refusal->isTemporary($this->wasConnected)) {
+            $this->stopWith(new RuntimeException(
+                "The API refused the WebSocket (HTTP {$refusal->statusCode}): {$refusal->getMessage()}",
+                $refusal->statusCode,
+                $e,
+            ));
+
+            return;
+        }
+
+        $this->logger->error('WebSocket connection failed', ['error' => $e->getMessage()]);
+        $this->emit('error', ['error' => $e]);
+
+        if ($this->running) {
+            $this->scheduleReconnect($tokenRefused ? self::CLOSE_DO_NOT_REUSE_TOKEN : null);
+        }
+    }
+
+    /**
+     * The HTTP answer in the connector's message. Its body may be missing: the
+     * connector reports the answer as soon as it has the headers.
+     */
+    private function refusal(string $answer): ?SpooledError
+    {
+        try {
+            $response = Message::parseResponse($answer);
+        } catch (Throwable) {
+            return null; // No HTTP answer: not connected, timed out.
+        }
+
+        $status = $response->getStatusCode();
+        if ($status >= 300 && $status < 400) {
+            return SpooledError::redirect(
+                $status,
+                $response->getHeaderLine('Location'),
+                (string) preg_replace('/^ws/', 'http', $this->wsUrl) . '/api/v1/ws',
+            );
+        }
+
+        return $status >= 400
+            ? SpooledError::fromResponse($status, (string) $response->getBody(), $response->getHeaders())
+            : null;
+    }
+
+    /**
+     * Replace a connection that has gone completely silent.
+     */
+    private function checkLiveness(): void
+    {
+        $connection = $this->connection;
+        if ($connection === null || microtime(true) - $this->lastMessageAt < self::IDLE_TIMEOUT_SECONDS) {
+            return;
+        }
+
+        $this->logger->warning('WebSocket idle, reconnecting');
+        $this->connectionEnded(null, 'No message for ' . (int) self::IDLE_TIMEOUT_SECONDS . ' seconds');
+        $connection->close();
+    }
+
+    private function cancelTimer(string $name): void
+    {
+        if (isset($this->timers[$name])) {
+            \React\EventLoop\Loop::get()->cancelTimer($this->timers[$name]);
+            unset($this->timers[$name]);
+        }
+    }
+
+    /**
+     * Disconnect from the WebSocket server. A connection that is just being
+     * opened and a reconnect that is planned are dropped too, and a blocking
+     * connect() returns.
      */
     public function disconnect(): void
     {
@@ -359,15 +551,14 @@ final class WebSocketClient
         // more drop. Refill it here, while connectedAt is still known.
         if ($this->connectionWasStable()) {
             $this->reconnectAttempts = 0;
-            $this->unstableCloses = 0;
             $this->refreshedToken = null;
         }
-        $this->connectedAt = null;
         $this->running = false;
 
-        if ($this->connection !== null) {
-            $this->connection->close();
-            $this->connection = null;
+        $connection = $this->connection;
+        $this->dropConnection();
+        if ($connection !== null) {
+            $this->emit('disconnected', ['code' => 1000, 'reason' => '']);
         }
     }
 
@@ -398,6 +589,11 @@ final class WebSocketClient
             return;
         }
 
+        $this->lastMessageAt = microtime(true);
+        if (!is_array($data) || !$this->isWanted($data)) {
+            return;
+        }
+
         // The backend serializes each event with its PascalCase enum variant
         // as `type` (e.g. "JobCompleted"). Map it to the SDK's dotted event
         // name (e.g. "job.completed") so typed handlers registered via on()
@@ -406,10 +602,13 @@ final class WebSocketClient
         $type = self::EVENT_TYPE_MAP[$rawType] ?? $rawType;
         $this->logger->debug('WebSocket message received', ['type' => $type, 'rawType' => $rawType]);
 
-        // Dispatch to type-specific handlers
-        if (isset($this->eventHandlers[$type])) {
+        // Dispatch to type-specific handlers. The SSE stream calls a status change
+        // `job.status`; a handler for that name works here too.
+        $handler = $this->eventHandlers[$type]
+            ?? ($type === 'job.status_changed' ? $this->eventHandlers['job.status'] ?? null : null);
+        if ($handler !== null) {
             try {
-                ($this->eventHandlers[$type])($data);
+                $handler($data);
             } catch (Throwable $e) {
                 $this->logger->warning('Event handler error', ['error' => $e->getMessage()]);
             }
@@ -423,6 +622,54 @@ final class WebSocketClient
                 $this->logger->warning('Message handler error', ['error' => $e->getMessage()]);
             }
         }
+    }
+
+    /**
+     * Whether an event matches the subscriptions. The server filters too, but it
+     * sends everything between opening the socket and the first subscribe
+     * command, and again once the last filter is gone.
+     *
+     * @param array<string, mixed> $message
+     */
+    private function isWanted(array $message): bool
+    {
+        if (!$this->filtered || in_array($message['type'] ?? null, ['Ping', 'Error'], true)) {
+            return true;
+        }
+
+        $event = is_array($message['data'] ?? null) ? $message['data'] : [];
+        foreach ($this->subscriptions as $sub) {
+            if (($sub['queue'] === null || $sub['queue'] === ($event['queue_name'] ?? null))
+                && ($sub['jobId'] === null || $sub['jobId'] === ($event['job_id'] ?? null))) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * The event in the shape of the SSE stream: `name` as the API names it there,
+     * `data` with the event's fields, the raw message under `envelope`. `type` stays
+     * the one of the raw message (`JobFailed`), which programs compare with.
+     *
+     * @internal
+     * @param array<string, mixed> $message
+     * @return array<string, mixed>
+     */
+    public static function toStreamEvent(array $message): array
+    {
+        $rawType = is_string($message['type'] ?? null) ? $message['type'] : 'message';
+        $name = self::EVENT_TYPE_MAP[$rawType] ?? $rawType;
+
+        return [
+            'type' => $rawType,
+            'name' => $name === 'job.status_changed' ? 'job.status' : $name,
+            'data' => $message['data'] ?? [],
+            'id' => null,
+            'retry' => null,
+            'envelope' => $message,
+        ];
     }
 
     /**
@@ -458,6 +705,8 @@ final class WebSocketClient
     private function noteConnected(): void
     {
         $this->connectedAt = microtime(true);
+        $this->wasConnected = true;
+        $this->lastMessageAt = $this->connectedAt;
     }
 
     /**
@@ -471,10 +720,8 @@ final class WebSocketClient
         // that kept it up is no longer "the fresh token from the last 1008".
         // A revocation after that is a new event and may refresh again.
         $stable = $this->connectionWasStable();
-        $opened = $this->connectedAt !== null;
         if ($stable) {
             $this->reconnectAttempts = 0;
-            $this->unstableCloses = 0;
             $this->refreshedToken = null;
         }
         $this->connectedAt = null;
@@ -494,22 +741,16 @@ final class WebSocketClient
             if ($freshTokenRejected || $this->tokenProvider === null) {
                 $this->forceTokenRefresh = false;
 
-                return 'WebSocket closed with 1008 (token expired or authorization revoked). The rejected access token will not be reused.';
+                return self::TOKEN_REFUSED;
             }
 
             $this->forceTokenRefresh = true;
         }
 
-        // Every attempt grows the backoff delay; only a socket that opened and
-        // dropped before it was stable counts toward the ceiling.
+        // Every attempt grows the backoff delay, up to its maximum. There is no
+        // last attempt: a server that accepts and closes (its event channel is
+        // down) comes back like one that cannot be reached.
         $this->reconnectAttempts++;
-        if ($opened && !$stable) {
-            $this->unstableCloses++;
-            if ($this->unstableCloses > self::MAX_RECONNECT_ATTEMPTS) {
-                return 'WebSocket reconnect stopped after ' . self::MAX_RECONNECT_ATTEMPTS
-                    . ' connections in a row closed right after opening';
-            }
-        }
 
         return null;
     }
@@ -521,14 +762,12 @@ final class WebSocketClient
     {
         $stopReason = $this->noteDisconnect($closeCode);
         if ($stopReason !== null) {
-            $this->running = false;
-            $this->logger->warning($stopReason);
-            $this->emit('error', ['error' => new RuntimeException($stopReason)]);
+            $this->stopWith(new RuntimeException($stopReason));
 
             return;
         }
 
-        $delay = min(
+        $delay = (int) min(
             $this->reconnectDelay * (2 ** ($this->reconnectAttempts - 1)),
             $this->maxReconnectDelay,
         );
@@ -536,8 +775,8 @@ final class WebSocketClient
         $this->logger->info('Reconnecting in {delay}ms', ['delay' => $delay]);
         $this->emit('reconnecting', ['delay' => $delay, 'attempt' => $this->reconnectAttempts]);
 
-        $loop = \React\EventLoop\Loop::get();
-        $loop->addTimer($delay / 1000, function (): void {
+        $this->timers['reconnect'] = \React\EventLoop\Loop::get()->addTimer($delay / 1000, function (): void {
+            unset($this->timers['reconnect']);
             if ($this->running) {
                 // Re-establish on the already-running loop. Do NOT call
                 // connect() here: that would invoke Loop::run() a second time
@@ -563,7 +802,17 @@ final class WebSocketClient
         // connect() guarantees an access token is present; there is no
         // api_key fallback because the endpoint does not accept it.
         if ($token !== null) {
-            $url .= '?' . http_build_query(['token' => $token]);
+            $query = ['token' => $token];
+            // A single filter goes along: the server then sends nothing else from
+            // the start, and answers 403 for a queue outside the key's scope. It
+            // ignores a later subscribe command for such a queue.
+            if (count($this->subscriptions) === 1) {
+                $query += array_filter([
+                    'queue' => $this->subscriptions[0]['queue'],
+                    'job_id' => $this->subscriptions[0]['jobId'],
+                ], static fn (?string $value): bool => $value !== null);
+            }
+            $url .= '?' . http_build_query($query);
         }
 
         return $url;

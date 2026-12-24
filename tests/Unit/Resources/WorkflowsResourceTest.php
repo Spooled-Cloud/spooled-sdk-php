@@ -21,7 +21,7 @@ final class WorkflowsResourceTest extends TestCase
     public function create_maps_job_queue_alias_to_queue_name(): void
     {
         $captured = null;
-        $httpClient = $this->createMock(HttpClient::class);
+        $httpClient = $this->createStub(HttpClient::class);
         $httpClient->method('post')->willReturnCallback(
             function (...$args) use (&$captured): array {
                 $captured = $args[1] ?? null;
@@ -65,7 +65,7 @@ final class WorkflowsResourceTest extends TestCase
     public function create_sends_timeout_seconds_from_a_job_definition(): void
     {
         $captured = null;
-        $httpClient = $this->createMock(HttpClient::class);
+        $httpClient = $this->createStub(HttpClient::class);
         $httpClient->method('post')->willReturnCallback(
             function (...$args) use (&$captured): array {
                 $captured = $args[1] ?? null;
@@ -138,7 +138,7 @@ final class WorkflowsResourceTest extends TestCase
     #[Test]
     public function list_jobs_keeps_non_object_payload_and_maps_attempt_and_error_message(): void
     {
-        $httpClient = $this->createMock(HttpClient::class);
+        $httpClient = $this->createStub(HttpClient::class);
         $httpClient->method('get')->willReturn([
             'id' => 'wf_1',
             'name' => 'ETL',
@@ -172,7 +172,7 @@ final class WorkflowsResourceTest extends TestCase
     #[Test]
     public function list_jobs_maps_timeout_ms_to_seconds(): void
     {
-        $httpClient = $this->createMock(HttpClient::class);
+        $httpClient = $this->createStub(HttpClient::class);
         $httpClient->method('get')->willReturn([
             'id' => 'wf_1',
             'name' => 'ETL',
@@ -254,7 +254,7 @@ final class WorkflowsResourceTest extends TestCase
     public function add_dependencies_sends_depends_on_not_depends_on_job_ids(): void
     {
         $captured = null;
-        $httpClient = $this->createMock(HttpClient::class);
+        $httpClient = $this->createStub(HttpClient::class);
         $httpClient->method('post')->willReturnCallback(
             function (...$args) use (&$captured): array {
                 $captured = $args[1] ?? null;

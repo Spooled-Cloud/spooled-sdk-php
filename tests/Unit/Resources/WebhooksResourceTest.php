@@ -18,7 +18,7 @@ final class WebhooksResourceTest extends TestCase
     #[Test]
     public function test_maps_the_probe_body_not_a_delivery(): void
     {
-        $httpClient = $this->createMock(HttpClient::class);
+        $httpClient = $this->createStub(HttpClient::class);
         $httpClient->method('post')->willReturn([
             'success' => true,
             'statusCode' => 200,

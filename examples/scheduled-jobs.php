@@ -6,21 +6,22 @@ declare(strict_types=1);
  * Scheduled jobs example for the Spooled PHP SDK.
  */
 
-require_once __DIR__ . '/../vendor/autoload.php';
+require_once __DIR__ . '/bootstrap.php';
 
 use Spooled\SpooledClient;
 use Spooled\Config\ClientOptions;
 
 // Create client
 $client = new SpooledClient(new ClientOptions(
-    apiKey: getenv('API_KEY') ?: 'your-api-key',
+    apiKey: apiKey(),
+    baseUrl: baseUrl(),
 ));
 
 // Create a schedule
 $schedule = $client->schedules->create([
     'name' => 'daily-report',
     'queue' => 'reports',
-    'schedule' => '0 9 * * *',  // Every day at 9 AM
+    'schedule' => '0 0 9 * * *',  // Every day at 9 AM (seconds first)
     'payload' => [
         'type' => 'daily',
         'format' => 'pdf',
@@ -44,14 +45,14 @@ foreach ($list->schedules as $s) {
 
 // Trigger the schedule immediately
 echo "\nTriggering schedule manually...\n";
-$job = $client->schedules->trigger($schedule->id);
-echo "Created job: {$job->id}\n";
+$run = $client->schedules->trigger($schedule->id);
+echo "Created job: {$run['jobId']}\n";
 
 // Get execution history
 $history = $client->schedules->history($schedule->id);
 echo "\nExecution history:\n";
 foreach ($history as $entry) {
-    echo "  - {$entry->executedAt}: {$entry->status}\n";
+    echo "  - {$entry->executedAt}: {$entry->status} (job {$entry->jobId})\n";
 }
 
 // Pause the schedule

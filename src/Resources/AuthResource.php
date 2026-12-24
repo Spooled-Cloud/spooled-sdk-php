@@ -29,7 +29,7 @@ final class AuthResource extends BaseResource
             'apiKey' => $apiKey,
         ]);
 
-        return AuthTokens::fromArray($response);
+        return AuthTokens::fromArray(self::requireOne($response, 'accessToken'));
     }
 
     /**
@@ -41,7 +41,7 @@ final class AuthResource extends BaseResource
             'refreshToken' => $refreshToken,
         ]);
 
-        return AuthTokens::fromArray($response);
+        return AuthTokens::fromArray(self::requireOne($response, 'accessToken'));
     }
 
     /**
@@ -94,12 +94,17 @@ final class AuthResource extends BaseResource
 
     /**
      * Start email login flow.
+     *
+     * @param string|null $turnstileToken The answer of the Cloudflare Turnstile widget. A server
+     *                                    with a Turnstile secret refuses the call without it.
      */
-    public function emailStart(string $email): EmailLoginStartResponse
+    public function emailStart(string $email, ?string $turnstileToken = null): EmailLoginStartResponse
     {
-        $response = $this->httpClient->post('auth/email/start', [
-            'email' => $email,
-        ]);
+        $body = ['email' => $email];
+        if ($turnstileToken !== null) {
+            $body['turnstileToken'] = $turnstileToken;
+        }
+        $response = $this->httpClient->post('auth/email/start', $body);
 
         return EmailLoginStartResponse::fromArray($response);
     }

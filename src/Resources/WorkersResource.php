@@ -6,6 +6,7 @@ namespace Spooled\Resources;
 
 use Spooled\Types\Worker;
 use Spooled\Types\WorkerList;
+use Spooled\Util\PathSegment;
 
 /**
  * Workers resource for managing workers.
@@ -13,7 +14,10 @@ use Spooled\Types\WorkerList;
 final class WorkersResource extends BaseResource
 {
     /**
-     * List all workers.
+     * List workers.
+     *
+     * The API returns the 100 seen last and has no filters or paging: `$params`
+     * change nothing.
      *
      * @param array<string, mixed> $params
      */
@@ -48,7 +52,15 @@ final class WorkersResource extends BaseResource
      */
     public function register(array $params): Worker
     {
-        $response = $this->httpClient->post('workers/register', $params);
+        $response = self::requireOne($this->httpClient->post('workers/register', $params), 'id');
+
+        // The answer has only the id, the queue and the two intervals. The rest is
+        // what was sent; without it the worker had no hostname and no capacity.
+        foreach (['hostname', 'maxConcurrency', 'workerType', 'version', 'metadata'] as $key) {
+            if (!isset($response[$key]) && isset($params[$key])) {
+                $response[$key] = $params[$key];
+            }
+        }
 
         return Worker::fromArray($response);
     }
@@ -58,9 +70,9 @@ final class WorkersResource extends BaseResource
      */
     public function get(string $workerId): Worker
     {
-        $response = $this->httpClient->get("workers/{$workerId}");
+        $response = $this->httpClient->get('workers/' . PathSegment::id($workerId, 'worker id'));
 
-        return Worker::fromArray($response);
+        return Worker::fromArray(self::requireOne($response, 'id'));
     }
 
     /**
@@ -70,11 +82,16 @@ final class WorkersResource extends BaseResource
      * Idempotent, so network errors, timeouts and 5xx are retried (a missed
      * heartbeat for 2 minutes gets the worker marked offline and its jobs released).
      *
-     * @param array<string, mixed> $params Optional stats to include
+     * @param array<string, mixed> $params `currentJobs` (0 when omitted), `status`, `metadata`
      */
     public function heartbeat(string $workerId, array $params = []): void
     {
-        $this->httpClient->post("workers/{$workerId}/heartbeat", $params, forceRetry: true);
+        // Required by the API: a call without it was refused.
+        if (!isset($params['currentJobs']) && !isset($params['current_jobs'])) {
+            $params['currentJobs'] = 0;
+        }
+
+        $this->httpClient->post('workers/' . PathSegment::id($workerId, 'worker id') . '/heartbeat', $params, forceRetry: true);
     }
 
     /**
@@ -82,6 +99,6 @@ final class WorkersResource extends BaseResource
      */
     public function deregister(string $workerId): void
     {
-        $this->httpClient->post("workers/{$workerId}/deregister");
+        $this->httpClient->post('workers/' . PathSegment::id($workerId, 'worker id') . '/deregister');
     }
 }

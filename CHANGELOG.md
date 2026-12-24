@@ -7,6 +7,228 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-24
+
+### Security
+
+- **An id can no longer send a call to another endpoint.** Ids went into the URL
+  as they were, so an application that passed on an id from its own users could
+  be made to call anything its key may call:
+  `$client->jobs->cancel('../queues/orders?delete_jobs=true#')` deleted a queue
+  with its jobs. Every method that takes an id now checks it before a request
+  leaves. An id that is empty, is `.` or `..`, or contains a slash, a backslash,
+  `?`, `#`, `%` or a control character is refused with a `ValidationError` (code
+  `INVALID_PATH_PARAMETER`); no id the API issues looks like that. Queue names
+  are escaped instead, so every existing name still works; only an empty name,
+  `.` and `..` are refused.
+- **Redirects are not followed.** The admin key (`X-Admin-Key`), an
+  `X-Webhook-Token` and your own `ClientOptions::$headers` were sent on to the
+  host a redirect named. A 301 or 302 also turned a POST into a GET, so
+  `jobs->create()` returned `created: true` and no job existed. A redirect is
+  now a `SpooledError` (code `REDIRECT`) that names the target. If your `baseUrl`
+  redirects, for example from `http://` to `https://`, set it to the final
+  address.
+- **`validateGitHubSignature()` and `validateStripeSignature()` refuse an empty
+  secret.** With an environment variable that was not set, everybody could sign a
+  request that passed the check.
+- **The gRPC client does not send the key of your own server to Spooled Cloud.** With
+  only `baseUrl` set, `$client->grpc()` connected to `grpc.spooled.cloud` and
+  presented the API key there. It now throws until `grpcAddress` is set. A key that
+  is sent without TLS to another machine is logged as a warning.
+
+### Added
+
+- `admin->createOrganization()`, `createApiKey()`, `resetUsage()` and
+  `listPlans()`; `billing->createCheckout()`;
+  `organizations->startBillingEmailVerification()` and `verifyBillingEmail()`.
+- `auth->emailStart()` takes the Cloudflare Turnstile token that a server with a
+  Turnstile secret asks for.
+- `ApiKeyList::$hasMore`: a list has at most 100 keys, and nothing said that more
+  exist. Also `ApiKey::$rateLimit`, `Queue::$rateLimit` and
+  `ScheduleHistoryEntry::$jobStatus`; `$duration` there is filled in.
+- **`$event['name']` in the callbacks of `realtime()->subscribe*()`:** `job.failed`,
+  `job.completed` and so on, whichever transport is in use. The event also has the raw
+  message under `envelope` on both.
+
+### Deprecated
+
+- **`$event['type']` in those callbacks when the connection is a WebSocket** (that is,
+  with `ratchet/pawl` installed). It is `JobFailed` there, against the documentation,
+  and stays so in 1.x: code that compares with it goes on working. Compare
+  `$event['name']` with `job.failed` instead. In 2.0 `type` is the same as `name`, and
+  the API's pings no longer reach these callbacks.
+- **`nyholm/psr7` arrives through this package for the last time.** The SDK does not
+  use it. If your application does, require it yourself:
+  `composer require nyholm/psr7`. It goes in 2.0.
+
+### Changed
+
+- **Guzzle 8 and protobuf 5 are allowed** (`guzzlehttp/guzzle` `^8.8.1`,
+  `google/protobuf` `^5.34`). Guzzle 7 and protobuf 4.33 keep working. Composer
+  may now install the new majors; if your own code uses Guzzle, read its
+  [upgrade guide](https://github.com/guzzle/guzzle/blob/8.0/UPGRADING.md), or
+  require `guzzlehttp/guzzle:^7.19.1` to stay.
+- **`guzzlehttp/guzzle` must be 7.19.1 or newer** (was 7.12.1) and
+  `guzzlehttp/psr7` 2.13.4 or newer, because older releases have published
+  security advisories.
+- `ratchet/pawl` (WebSocket) does not work with Guzzle 8 yet. See the README if
+  Composer refuses to add it.
+- **`Retry-After` is waited for in full, also on a 503.** It was cut at
+  `RetryConfig::$maxDelay` (the early attempt is refused again) and ignored on a
+  503. When all waits of a call would exceed `maxDelay * maxRetries`, the error
+  is thrown at once; `RateLimitError` and now also `ServerError` carry the wait
+  in `$retryAfter`. `complete`, `fail` and heartbeats still wait at most
+  `maxDelay`, because they must arrive before the lease ends. A worker whose claim
+  was rate limited waits as long as the server asked, at most 30 seconds.
+- **A 2xx answer that is not the API's JSON is an error.** A login page or an
+  empty answer from a proxy gave a `CreateJobResult` with `created: true` and an
+  empty id, a `Job` that was "pending", a worker without an id. It is now a
+  `SpooledError` with code `INVALID_RESPONSE`.
+- **A refused realtime stream ends with an error.** With a revoked key, an expired
+  token or a queue outside the key's scope, `SseClient::listen()` and the
+  `realtime()->subscribe*()` calls retried forever without a word. A 401, 403 or
+  404 of the API now goes to the `error` handler, or is thrown when none is
+  registered. The WebSocket client does the same, and asks for a new token once
+  after a 401. A status that a proxy sends while the API restarts ends nothing.
+- **The WebSocket client has no last reconnect attempt any more.** Since 1.6.0 it
+  stopped after 10 connections in a row that the server accepted and closed at
+  once, so an outage of a few minutes ended it for good. It keeps trying, with at
+  most 30 seconds between attempts, until `disconnect()`.
+- **`maxRetries` and `timeoutSeconds` of a job in `bulkEnqueue()` take effect.** They
+  were always documented and always dropped, so these jobs got the default of the
+  batch, or 3 retries and 300 seconds. Now they retry as often as they say. The API
+  takes both only for a whole batch, so jobs that differ in them are sent in one
+  request per combination, and each request counts against the rate limit. All
+  requests are checked before the first one leaves. If a later one fails, the call
+  returns what was created in `$succeeded` and the rest in `$failed`; `mayExist` marks
+  a job whose answer was lost. A value the API does not take is still
+  ignored, and now logged.
+- **Integers beyond `PHP_INT_MAX` in a payload or result arrive as strings.**
+  They became floats and lost digits.
+
+### Fixed
+
+- **A burst of rate-limited calls or a short outage no longer costs finished
+  jobs.** A 429 counted as an outage, and an open circuit breaker also refused
+  `complete`, `fail` and heartbeats, so a finished job was never acknowledged and
+  ran again. A 429 no longer counts, and those four calls pass an open breaker.
+- **A call whose answer was lost is not reported as a failure.** When the
+  connection dropped after the API had completed a job, the retry got `409 Job is
+  already completed` and `jobs->complete()` threw. The same happened to `fail`,
+  to `jobs->cancel()` (409) and to every `delete()` (404). The outcome of the
+  first attempt now counts.
+- **A proxy that answers for the API while it restarts no longer costs a result.**
+  `404 page not found` from a router without a backend counted as "this job does
+  not exist": `complete` and `fail` gave up at once, a running handler lost its
+  lease, and the job ran again. Such answers are now repeated like a 502, by
+  GET, PUT and DELETE calls too. The new `SpooledError::isForeignAnswer()` tells them from the
+  API's own answers. The class of the error still follows the status.
+- **`jobs->create()` cannot create two jobs when a connection breaks.** cURL sends a
+  request again on its own when a kept-alive connection closes without an answer, so
+  a server that was killed at that moment could get the job twice, and the call
+  reported success. Calls that must not run twice (`create()` without an
+  `idempotencyKey`, `bulkEnqueue()`, `schedules->trigger()`, new keys and tokens) now
+  use a new connection. That costs one connection set-up per call; with an
+  `idempotencyKey`, `create()` goes over the open connection as before.
+- **`schedules->update($id, ['enabled' => false])` switches the schedule off.** The
+  documented way did nothing and reported no error; `paused` neither. Both also
+  work on `create()`.
+- **`bulkEnqueue()` keeps `scheduledFor` of each job.** It was dropped, and the job ran
+  at once.
+- **Arguments the API has no field for are reported.** `metadata` and
+  `dependencies` on `jobs->create()`, and `tags`, `expiresAt` or another `queue` on
+  a job of a batch were dropped in silence; a job with `dependencies` ran before
+  its parent. They still do nothing, but are now logged and raised as a PHP
+  deprecation.
+- **`apiKeys->regenerate()` does not lose the new key.** When the old key could not
+  be deleted, the new one was thrown away with the error, and both stayed active.
+  The error is now a `KeyRotationError` with `getNewKey()`.
+- **`validateStripeSignature()` accepts deliveries while a secret is being rolled.**
+  Stripe then sends one signature per active secret, and only the last one was
+  compared.
+- **gRPC calls have a deadline.** They could block for ever when the network dropped
+  packets. `$client->grpc()` uses `requestTimeout` (at least 5 seconds), a standalone
+  client 30 seconds; `GrpcOptions(timeout: 0.0)` switches it off.
+- `waitForReady()` connects, waits and throws when the deadline passes. It never
+  contacted the server and succeeded for a dead address. It also takes any
+  `DateTimeInterface`.
+- `grpcAddress: 'localhost:50051'` works without `GrpcOptions`. It was always dialed with
+  TLS; now a server on localhost is asked first, and one without TLS is called without.
+  A local server with TLS and your own root certificates works as before.
+- gRPC `enqueue()` sends `tags` and `scheduledFor`, and refuses a payload that is not a
+  JSON object; a text payload arrived empty. `getJob()` and `dequeue()` return every
+  field of the job, `getStats()` also `scheduled`, `total` and `maxAgeMs`.
+- `$client->grpc()` can be called again after it failed, and follows new options. A
+  standalone client's `$queue` and `$workers` work without `waitForReady()`.
+- `workers->heartbeat($id)` works without further arguments.
+- `admin->listJobs()` takes the filters of `jobs->list()`; a list of statuses or a
+  date was not applied, and `hasMore` was always false.
+- `admin->setOrganizationLimits()` takes camelCase names, and `[]` resets the limits.
+- The worker returned by `workers->register()` has the hostname and the capacity it
+  was registered with, not an empty name and 0.
+- `DateTimeInterface` values work wherever the docs show them (`scheduledAt`,
+  `expiresAt`, bulk items). They were sent as a dump of the PHP object, and the
+  request failed.
+- A path in `baseUrl` (`https://example.com/spooled`) is kept without a slash at
+  the end too, an `/api/v1` at its end is not doubled, whitespace around `baseUrl`
+  is trimmed, and `ClientOptions::with(['baseUrl' => ...])` moves the derived
+  `wsUrl` along. It kept the old one, so a WebSocket to a staging server connected to production.
+- An error answer of another shape (`{"error": {...}}`, a numeric `code`, `details`
+  as text) keeps its HTTP status. It surfaced as `NetworkError: Unexpected error`.
+- A connect timeout that newer cURL versions word differently is a `TimeoutError`.
+- **SSE streams no longer drop out whenever a queue is quiet.** A pause of 5
+  seconds without an event counted as a broken connection. The client then waited
+  up to 30 seconds before it connected again, and every event in between was lost:
+  on a quiet queue, most of them. This is the default transport, used unless
+  `ratchet/pawl` is installed.
+- The WebSocket client notices a connection that died silently (no message for 90
+  seconds; the API pings every 30) and reconnects.
+- WebSocket subscriptions are also applied in the client. The server sends every
+  event of the organization until it has read the first subscription, and again
+  after the last one was removed.
+- `disconnect()` also cancels a planned reconnect and a connection that is just
+  being opened. `connect()` could end up with two connections, and `disconnect()`
+  could take up to 30 seconds to return.
+- A connection that fails is reported to the SSE client's `error` handler, and an
+  API that is down when `connect()` or `listen()` is called is retried.
+- `job.status` and `job.status_changed` name the same event on both transports.
+- **A worker keeps the result of a finished job through a restart of the API.** It
+  gave up on `complete` after about 7 seconds and moved on; the job ran again
+  after its lease, or went to the dead-letter queue although it had succeeded. It
+  now sends the acknowledgement until the API answers or the lease is over (after
+  `stop()`: until `shutdownTimeout`), and stays online meanwhile. When the API accepts
+  other calls and fails this one for a minute, the worker emits `error` and goes on.
+- **A completed job is no longer reported as an `error`** when the API had
+  recorded the completion and only its answer was lost.
+- **A value given to `JobContext::setResult()` is stored** when the handler
+  returns nothing. It was ignored, and the job completed without a result.
+- **A handler that catches everything no longer escapes its timeouts.** After
+  `catch (\Throwable)` had swallowed the job timeout, neither the job timeout nor
+  `shutdownTimeout` was enforced again, and the job was completed. It is now
+  failed with `Job timeout exceeded`, and the shutdown timeout still applies.
+- **A worker that uses an access token renews leases with the current one.** After
+  `SpooledClient::setAccessToken()` it claimed with the new token and renewed with
+  the old one, so every job longer than half a lease was aborted. `realtime()` and
+  `getOptions()` use the new token too.
+- A NUL character in an exception message or a result (PHP puts one into the name
+  of an anonymous class) no longer keeps the job from being failed or completed.
+- `WorkerConfig` refuses an empty `queueName`, a `concurrency` below 1 and a
+  `leaseDuration` outside 5 to 3600 seconds. With these the worker started and
+  got an error on every claim, or never claimed. A `pollInterval` of 0 waits
+  100 ms between empty polls instead of polling without a pause.
+- An empty `metadata` or `settings` array is sent as `{}`, not `[]`.
+- **All examples run.** Three stopped with a fatal error, one printed an empty job
+  id, and Ctrl+C did not end the realtime one. They and
+  `scripts/test-production.php` have no default address any more: set `BASE_URL`.
+- `docs/resources.md` shows calls that work: `queues->pause()` with a reason,
+  `schedules->trigger()`, `jobs->batchStatus()`, `jobs->boostPriority()` (it sets the
+  priority) and `admin->createApiKey()`.
+- The package that Composer downloads has no tests, examples, scripts and CI files.
+- `WorkerState`, `WorkerEvent`, `ActiveJob`, `DlqOperations`,
+  `WorkflowJobsSubResource`, `GrpcQueueResource` and `GrpcWorkersResource` can be
+  autoloaded. Each lived in another class's file, so naming one first gave
+  "Class not found".
+
 ## [1.7.0] - 2026-11-16
 
 Fixes from testing the published 1.6.0 against production, and a webhook
@@ -233,6 +455,11 @@ are additive. Existing calls keep working, and responses parse as before.
 
 ### Deprecated
 
+- **`$event['type']` in those callbacks when the connection is a WebSocket** (that is,
+  with `ratchet/pawl` installed). It is `JobFailed` there, against the documentation,
+  and stays so in 1.x: code that compares with it goes on working. Compare
+  `$event['name']` with `job.failed` instead. In 2.0 `type` is the same as `name`, and
+  the API's pings no longer reach these callbacks.
 These fields have no API counterpart. They are kept for compatibility:
 
 - `QueueStats::$total`, `$cancelled`, `$scheduled` and `$throughput` are always

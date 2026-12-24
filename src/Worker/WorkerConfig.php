@@ -34,9 +34,9 @@ final readonly class WorkerConfig
          * says; run several worker processes for parallelism.
          */
         public int $concurrency = self::DEFAULT_CONCURRENCY,
-        /** Poll interval in milliseconds */
+        /** Poll interval in milliseconds; zero or less waits 100 ms */
         public int $pollInterval = self::DEFAULT_POLL_INTERVAL,
-        /** Lease duration in seconds */
+        /** Lease duration in seconds, 5 to 3600 */
         public int $leaseDuration = self::DEFAULT_LEASE_DURATION,
         /** Heartbeat fraction of lease duration */
         public float $heartbeatFraction = self::DEFAULT_HEARTBEAT_FRACTION,
@@ -59,7 +59,7 @@ final readonly class WorkerConfig
         /** Additional metadata */
         /** @var array<string, mixed>|null */
         public ?array $metadata = null,
-        /** Auto-start worker after construction */
+        /** @deprecated Has no effect: call start(), which blocks, yourself. */
         public bool $autoStart = false,
         /**
          * Stable worker identity, 1-128 characters from `[A-Za-z0-9._-]`.
@@ -77,8 +77,16 @@ final readonly class WorkerConfig
          */
         public ?string $workerId = null,
     ) {
-        if ($this->leaseDuration <= 0) {
-            throw new InvalidArgumentException('leaseDuration must be greater than zero.');
+        // Values the API refuses on every claim, or with which nothing is ever
+        // claimed: the worker used to start and log the same error forever.
+        if (trim($this->queueName) === '') {
+            throw new InvalidArgumentException('queueName must not be empty.');
+        }
+        if ($this->concurrency < 1) {
+            throw new InvalidArgumentException('concurrency must be at least 1.');
+        }
+        if ($this->leaseDuration < 5 || $this->leaseDuration > 3600) {
+            throw new InvalidArgumentException('leaseDuration must be between 5 and 3600 seconds.');
         }
         if ($this->heartbeatFraction <= 0 || $this->heartbeatFraction >= 1) {
             throw new InvalidArgumentException('heartbeatFraction must be greater than zero and less than one.');

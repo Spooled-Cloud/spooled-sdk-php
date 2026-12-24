@@ -8,6 +8,7 @@ use Spooled\Types\Schedule;
 use Spooled\Types\ScheduleHistoryEntry;
 use Spooled\Types\ScheduleList;
 use Spooled\Types\SuccessResponse;
+use Spooled\Util\PathSegment;
 
 /**
  * Schedules resource for managing scheduled jobs.
@@ -41,7 +42,12 @@ final class SchedulesResource extends BaseResource
         // cron_expression, next_run_at}); it never echoes timezone, queue_name
         // or payload_template. Backfill the fields the caller supplied so
         // create() returns a Schedule consistent with a subsequent get().
-        $response = $this->applyCreateFallbacks($response, $params);
+        $response = self::requireOne($this->applyCreateFallbacks($response, $params), 'id');
+
+        // The API creates every schedule active.
+        if (($params['isActive'] ?? $params['is_active'] ?? true) === false) {
+            return $this->pause((string) $response['id']);
+        }
 
         return Schedule::fromArray($response);
     }
@@ -51,9 +57,9 @@ final class SchedulesResource extends BaseResource
      */
     public function get(string $scheduleId): Schedule
     {
-        $response = $this->httpClient->get("schedules/{$scheduleId}");
+        $response = $this->httpClient->get('schedules/' . PathSegment::id($scheduleId, 'schedule id'));
 
-        return Schedule::fromArray($response);
+        return Schedule::fromArray(self::requireOne($response, 'id'));
     }
 
     /**
@@ -64,10 +70,13 @@ final class SchedulesResource extends BaseResource
     public function update(string $scheduleId, array $params): Schedule
     {
         $params = $this->mapWriteParams($params);
+        $this->httpClient->warnIgnored('schedules->update()', $params, [
+            'queueName' => 'The queue of a schedule cannot be changed: create a new schedule.',
+        ]);
 
-        $response = $this->httpClient->put("schedules/{$scheduleId}", $params);
+        $response = $this->httpClient->put('schedules/' . PathSegment::id($scheduleId, 'schedule id'), $params);
 
-        return Schedule::fromArray($response);
+        return Schedule::fromArray(self::requireOne($response, 'id'));
     }
 
     /**
@@ -75,7 +84,7 @@ final class SchedulesResource extends BaseResource
      */
     public function delete(string $scheduleId): SuccessResponse
     {
-        $response = $this->httpClient->delete("schedules/{$scheduleId}");
+        $response = $this->deleteRow('schedules/' . PathSegment::id($scheduleId, 'schedule id'));
 
         return SuccessResponse::fromArray($response);
     }
@@ -85,9 +94,9 @@ final class SchedulesResource extends BaseResource
      */
     public function pause(string $scheduleId): Schedule
     {
-        $response = $this->httpClient->post("schedules/{$scheduleId}/pause");
+        $response = $this->httpClient->post('schedules/' . PathSegment::id($scheduleId, 'schedule id') . '/pause');
 
-        return Schedule::fromArray($response);
+        return Schedule::fromArray(self::requireOne($response, 'id'));
     }
 
     /**
@@ -95,9 +104,9 @@ final class SchedulesResource extends BaseResource
      */
     public function resume(string $scheduleId): Schedule
     {
-        $response = $this->httpClient->post("schedules/{$scheduleId}/resume");
+        $response = $this->httpClient->post('schedules/' . PathSegment::id($scheduleId, 'schedule id') . '/resume');
 
-        return Schedule::fromArray($response);
+        return Schedule::fromArray(self::requireOne($response, 'id'));
     }
 
     /**
@@ -107,7 +116,7 @@ final class SchedulesResource extends BaseResource
      */
     public function trigger(string $scheduleId): array
     {
-        $response = $this->httpClient->post("schedules/{$scheduleId}/trigger");
+        $response = $this->httpClient->post('schedules/' . PathSegment::id($scheduleId, 'schedule id') . '/trigger');
 
         return [
             'jobId' => (string) ($response['job_id'] ?? $response['jobId'] ?? ''),
@@ -123,7 +132,7 @@ final class SchedulesResource extends BaseResource
      */
     public function history(string $scheduleId, array $params = []): array
     {
-        $response = $this->httpClient->get("schedules/{$scheduleId}/history", $params);
+        $response = $this->httpClient->get('schedules/' . PathSegment::id($scheduleId, 'schedule id') . '/history', $params);
         // GET /schedules/{id}/history returns a raw array, not {history: [...]}.
         $isRawArray = isset($response[0]) && is_array($response[0]);
         $entries = $isRawArray ? $response : ($response['history'] ?? $response['data'] ?? []);
@@ -141,7 +150,8 @@ final class SchedulesResource extends BaseResource
      * cronExpression -> cron_expression, payloadTemplate -> payload_template).
      *
      * Documented aliases (see the README "Schedules" example): `queue`,
-     * `schedule` (or `cron`) and `payload`. Callers may also pass the canonical
+     * `schedule` (or `cron`), `payload`, and `enabled` or `paused` for
+     * `isActive`. Callers may also pass the canonical
      * names directly (`queueName`/`cronExpression`/`payloadTemplate`); those are
      * left untouched so existing callers keep working.
      *
@@ -166,6 +176,14 @@ final class SchedulesResource extends BaseResource
             unset($params['cron']);
         }
 
+        // 'enabled' / 'paused' -> 'isActive'. The API ignored both, so a schedule
+        // that was "disabled" went on creating jobs.
+        foreach (['enabled' => true, 'paused' => false] as $alias => $activeWhen) {
+            if (isset($params[$alias]) && !isset($params['isActive']) && !isset($params['is_active'])) {
+                $params['isActive'] = (bool) $params[$alias] === $activeWhen;
+            }
+            unset($params[$alias]);
+        }
         // 'payload' -> 'payloadTemplate'
         if (isset($params['payload']) && !isset($params['payloadTemplate'])) {
             $params['payloadTemplate'] = $params['payload'];

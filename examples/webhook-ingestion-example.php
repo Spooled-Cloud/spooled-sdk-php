@@ -9,15 +9,16 @@ declare(strict_types=1);
  * from GitHub, Stripe, and custom sources.
  */
 
-require_once __DIR__ . '/../vendor/autoload.php';
+require_once __DIR__ . '/bootstrap.php';
 
 use Spooled\SpooledClient;
 use Spooled\Config\ClientOptions;
+use Spooled\Errors\SpooledError;
 
 // Create client
 $client = new SpooledClient(new ClientOptions(
-    apiKey: getenv('API_KEY') ?: 'your-api-key',
-    baseUrl: getenv('BASE_URL') ?: 'https://api.spooled.cloud',
+    apiKey: apiKey(),
+    baseUrl: baseUrl(),
 ));
 
 echo "=== Webhook Ingestion Example ===\n\n";
@@ -90,18 +91,15 @@ echo "Expired signature rejected: " . ($isExpiredValid ? 'No ❌' : 'Yes ✅') .
 echo "3. Custom Webhook Ingestion\n";
 echo str_repeat('-', 40) . "\n";
 
-// Note: These methods require proper authentication to your organization
-// and use the /webhooks/{orgId}/custom endpoint
+// POST /webhooks/{orgId}/custom creates a job from a request of another service.
+// It takes the organization's webhook token, not only the API key.
 
 try {
-    // Get organization ID first
-    $orgs = $client->organizations->list();
-    if (count($orgs) > 0) {
-        $orgId = $orgs[0]->id;
+    $organizations = $client->organizations->list()->organizations;
+    if ($organizations !== []) {
+        $orgId = $organizations[0]->id;
         echo "Using organization: {$orgId}\n";
 
-        // Ingest a custom webhook
-        // This creates a job from the webhook payload
         $result = $client->ingest->custom($orgId, [
             'queueName' => 'custom-webhooks',
             'eventType' => 'user.created',
@@ -110,15 +108,15 @@ try {
                 'email' => 'user@example.com',
                 'createdAt' => date('c'),
             ],
-        ]);
+        ], ['webhookToken' => $client->organizations->getWebhookToken()->token]);
 
-        echo "Created job from webhook: {$result['jobId']}\n";
+        echo "Created job from webhook: {$result->jobId}\n";
     } else {
         echo "No organizations found.\n";
     }
-} catch (\Throwable $e) {
-    echo "Custom webhook ingestion: {$e->getMessage()}\n";
-    echo "(This is expected if webhook endpoint is not configured)\n";
+} catch (SpooledError $e) {
+    echo "Custom webhook ingestion failed: {$e->getMessage()}\n";
+    exit(1);
 }
 
 echo "\n";
@@ -138,6 +136,7 @@ $payload = file_get_contents('php://input');
 
 // Get signature from header
 $signature = $_SERVER['HTTP_X_HUB_SIGNATURE_256'] ?? '';
+$secret = getenv('GITHUB_WEBHOOK_SECRET') ?: ''; // empty: the check always fails
 $event = $_SERVER['HTTP_X_GITHUB_EVENT'] ?? '';
 
 // Validate

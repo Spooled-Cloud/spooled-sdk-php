@@ -6,14 +6,15 @@ declare(strict_types=1);
  * Workflow example for the Spooled PHP SDK.
  */
 
-require_once __DIR__ . '/../vendor/autoload.php';
+require_once __DIR__ . '/bootstrap.php';
 
 use Spooled\SpooledClient;
 use Spooled\Config\ClientOptions;
 
 // Create client
 $client = new SpooledClient(new ClientOptions(
-    apiKey: getenv('API_KEY') ?: 'your-api-key',
+    apiKey: apiKey(),
+    baseUrl: baseUrl(),
 ));
 
 // Create a workflow for order processing

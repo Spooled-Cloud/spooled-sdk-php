@@ -17,7 +17,7 @@ Official PHP SDK for [Spooled Cloud](https://spooled.cloud) - a modern job queue
 - **Optional gRPC transport** - High-performance binary protocol when extensions are available
 - **Retry & circuit breaker** - Built-in resilience with exponential backoff and circuit breaker
 - **Type-safe** - Full PHP 8.2+ type hints and readonly DTOs
-- **PSR-compliant** - Works with any PSR-compatible HTTP client and logger
+- **PSR-3 logging** - Pass any PSR-3 logger; HTTP runs on Guzzle
 - **Framework agnostic** - Use with Laravel, Symfony, or vanilla PHP
 - **Webhook ingestion** - Ingest custom webhooks into jobs; verify GitHub and Stripe signatures
 - **Dead Letter Queue (DLQ)** - Manage and retry failed jobs
@@ -39,7 +39,8 @@ Official PHP SDK for [Spooled Cloud](https://spooled.cloud) - a modern job queue
 - `ext-grpc` + `ext-protobuf` - Required for the gRPC transport
   (`pecl install grpc protobuf`). The `grpc/grpc` and `google/protobuf` Composer
   packages are already dependencies of this SDK; do not require them again.
-- `ratchet/pawl` - Required for WebSocket realtime (`composer require ratchet/pawl`).
+- `ratchet/pawl` - Required for WebSocket realtime (`composer require ratchet/pawl`;
+  see [WebSocket support](#websocket-support) if Composer refuses).
   Without it the realtime client uses SSE, which needs nothing extra.
 
 ## Installation
@@ -60,6 +61,14 @@ pecl install grpc protobuf
 
 ```bash
 composer require ratchet/pawl
+```
+
+`ratchet/pawl` works with `guzzlehttp/psr7` 2, which belongs to Guzzle 7. If your
+project already has Guzzle 8 installed, Composer refuses; install the two
+together:
+
+```bash
+composer require ratchet/pawl "guzzlehttp/guzzle:^7.19.1" --with-all-dependencies
 ```
 
 ## Quick Start
@@ -110,7 +119,12 @@ echo "Status: {$status->status}\n";
 
 ## Examples
 
-See the [`examples/`](examples/) directory for runnable code:
+See the [`examples/`](examples/) directory in the repository for runnable code. The
+examples have no default address: name the server they may talk to.
+
+```bash
+API_KEY=sp_test_... BASE_URL=http://localhost:8080 php examples/basic-usage.php
+```
 
 | Example | Description |
 |---------|-------------|
@@ -158,7 +172,7 @@ $jobs = $client->jobs->list([
     'q' => 'invoice',                        // id prefix, or text in the queue name / payload.job_type
     'jobType' => 'send-email',               // exact payload.job_type
     'createdAfter' => new DateTimeImmutable('-1 day'),  // RFC 3339 string or DateTimeInterface
-    'createdBefore' => '2026-10-12T00:00:00Z',
+    'createdBefore' => new DateTimeImmutable('now'),
     'tag' => 'billing',                      // a single tag
 ]);
 // A created_after/created_before that is not RFC 3339 is a ValidationError (400).
@@ -394,13 +408,20 @@ if ($realtime->isWebSocketAvailable()) {
 // call runs only after that. Event data comes as the server sends it, with
 // snake_case keys (job_id, queue_name, ...).
 $realtime->subscribeToQueue('my-queue', function (array $event) use ($realtime): void {
-    echo "Event: {$event['type']} - Job: {$event['data']['job_id']}\n";
-    if ($event['type'] === 'job.failed') {
+    if ($event['name'] === 'ping') {
+        return; // WebSocket only, every 30 seconds
+    }
+    echo "Event: {$event['name']} - Job: {$event['data']['job_id']}\n";
+    if ($event['name'] === 'job.failed') {
         $realtime->stop(); // subscribeToQueue() returns after this callback
     }
 });
 $client->close();
 ```
+
+Compare `$event['name']`: it is `job.failed` on both transports. `$event['type']` is
+the same over SSE, but `JobFailed` over WebSocket. Code that compares with that goes on
+working; it is deprecated, and `type` will be the same as `name` in 2.0.
 
 To watch several things on one connection, add the subscriptions to the SSE
 client first, then call the blocking `listen()`. End it with `stop()` from a
@@ -412,11 +433,11 @@ callback or a signal handler:
 $sse = $client->realtime()->sse();
 
 $sse->subscribeToQueue('my-queue', function (array $event): void {
-        echo "Queue event: {$event['type']}\n";
+        echo "Queue event: {$event['name']}\n";
     })
     ->subscribeToJob($jobId, function (array $event) use ($sse): void {
-        echo "Job event: {$event['type']}\n";
-        if (in_array($event['type'], ['job.completed', 'job.failed'], true)) {
+        echo "Job event: {$event['name']}\n";
+        if (in_array($event['name'], ['job.completed', 'job.failed'], true)) {
             $sse->stop();
         }
     });
@@ -431,7 +452,32 @@ $client->close();
 
 Over WebSocket the same pattern is
 `$realtime->ws()->subscribeToQueue('my-queue')->subscribeToJob($jobId)->on('message', $callback)->connect()`,
-which also blocks; end it with `disconnect()`.
+which also blocks; end it with `disconnect()`. There the callback gets the raw
+message (`type` is `JobCompleted`, not `job.completed`), pings included;
+`on('job.completed', ...)` works on both transports.
+
+Event names are `job.created`, `job.completed`, `job.failed` and `job.status`
+(a status change; the WebSocket client also calls it `job.status_changed`). The
+stream carries `system.health` as well.
+
+Both clients reconnect until you stop them, also when the API is down at the
+start. Events that happen while there is no connection are not sent again. An
+answer of the API that waiting cannot change ends the call: a refused credential
+(401), a queue outside the key's scope (403), an unknown address (404). So does a
+redirect before the first connection. The error goes to the `error` handler, or is
+thrown when none is registered. When a proxy answers for an API that is just being
+restarted, also with a 404, the client goes on trying:
+
+```php
+<?php
+
+$sse->on('error', function (array $event): void {
+    // A lost connection too; the client goes on by itself after that.
+    if (isset($event['error'])) {
+        error_log($event['error']->getMessage());
+    }
+});
+```
 
 #### Direct SSE Client
 
@@ -821,6 +867,10 @@ try {
 }
 ```
 
+A proxy or load balancer in front of the API answers by itself while it has no
+backend, often with a 404. `$e->isForeignAnswer()` is true for an error like that:
+check it before you conclude from a `NotFoundError` that a job is gone.
+
 ## gRPC Transport (Optional)
 
 For high-throughput workers, use the gRPC API:
@@ -861,7 +911,7 @@ $stats = $grpc->queue->getStats(['queueName' => 'fast-jobs']);
 $worker = $grpc->workers->register([
     'queueName' => 'fast-jobs',
     'hostname' => gethostname() ?: 'php-worker',
-    'concurrency' => 10,
+    'concurrency' => 1, // this loop handles one job at a time
 ]);
 $workerId = $worker['workerId'];
 
@@ -970,23 +1020,35 @@ if ($rateLimit !== null && $rateLimit->remaining === 0) {
 ```
 
 A quota 429 does not clear by waiting, so the client does not retry it (`$e->isQuotaExceeded()`
-tells the two apart) and it never counts toward the circuit breaker; a worker's
-`complete`/`fail` calls keep working while enqueues hit the cap.
+tells the two apart). No 429 counts toward the circuit breaker, and a worker's
+`complete`, `fail` and heartbeat calls pass even an open one.
 
 ## Retries
 
 Idempotent requests (GET, PUT, DELETE) are retried on network errors, timeouts,
-408, 429 (with `Retry-After`) and 5xx, up to `RetryConfig::$maxRetries`. A plain
+408, 429, 5xx and errors that a proxy sent instead of the API, up to
+`RetryConfig::$maxRetries`. A `Retry-After` header is waited
+for in full, as long as all such waits of a call stay within `maxDelay * maxRetries`;
+beyond that the error is thrown at once with the wait in `$e->retryAfter`. (Worker acks
+wait at most `maxDelay`: they must arrive before the lease ends.) A plain
 POST is not retried, because a lost response would run it twice: that is why
-`jobs->create()` is only retried when you pass an `idempotencyKey`. Worker acks
+`jobs->create()` is only retried when you pass an `idempotencyKey`. Without one it
+also uses a new connection each time, because cURL repeats a request by itself when a
+kept-alive connection breaks. With a key, many calls in a row are faster too. Worker acks
 (`jobs->complete()`, `jobs->fail()`, `jobs->heartbeat()`, `workers->heartbeat()`)
-are retried too: they are fenced by the lease. If the first attempt of a
-`complete` actually landed, the retry is answered with `409 Job is already completed`
-(a `ConflictError`).
+are retried too: they are fenced by the lease.
+
+When the answer to an attempt is lost and the retry shows that it had been carried
+out (the job is completed, the deleted schedule is gone), the call succeeds.
+
+Redirects are never followed: they are a `SpooledError` with `errorCode`
+`"REDIRECT"` that names the target. Set `baseUrl` to the final address of the API.
+A 2xx answer that is not the API's JSON (a login page, a proxy) is a `SpooledError`
+with `errorCode` `"INVALID_RESPONSE"`.
 
 ## Version Source
 
-Release `1.7.0` is defined once in `Spooled\Version::VERSION`. The default HTTP `User-Agent` and default `SpooledWorker` registration version derive from that constant. Application metadata may override the worker version explicitly.
+Release `1.8.0` is defined once in `Spooled\Version::VERSION`. The default HTTP `User-Agent` and default `SpooledWorker` registration version derive from that constant. Application metadata may override the worker version explicitly.
 
 ## Development
 
@@ -1019,7 +1081,7 @@ The SDK includes parity test scripts that match the Node.js and Python SDK test 
 API_KEY=sp_test_... BASE_URL=http://localhost:8080 composer scripts:test-local
 
 # Run production tests: use a key of a dedicated test organization
-API_KEY=sp_live_... composer scripts:test-production
+API_KEY=sp_live_... BASE_URL=https://api.spooled.cloud composer scripts:test-production
 
 # Interactive verification
 composer scripts:verify-production

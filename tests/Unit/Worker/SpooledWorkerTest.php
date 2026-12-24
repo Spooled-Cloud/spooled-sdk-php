@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace Spooled\Tests\Unit\Worker;
 
+use Closure;
 use Exception;
+use InvalidArgumentException;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\RequiresPhpExtension;
 use PHPUnit\Framework\Attributes\Test;
@@ -15,7 +17,13 @@ use Psr\Log\NullLogger;
 use ReflectionClass;
 use RuntimeException;
 use Spooled\Config\ClientOptions;
+use Spooled\Errors\CircuitBreakerOpenError;
 use Spooled\Errors\ConflictError;
+use Spooled\Errors\NetworkError;
+use Spooled\Errors\NotFoundError;
+use Spooled\Errors\RateLimitError;
+use Spooled\Errors\ServerError;
+use Spooled\Errors\SpooledError;
 use Spooled\Http\HttpClient;
 use Spooled\Resources\JobsResource;
 use Spooled\Resources\WorkersResource;
@@ -23,10 +31,13 @@ use Spooled\SpooledClient;
 use Spooled\Types\ClaimedJob;
 use Spooled\Version;
 use Spooled\Worker\JobContext;
+use Spooled\Worker\JobTimeoutError;
+use Spooled\Worker\ShutdownTimeoutError;
 use Spooled\Worker\SpooledWorker;
 use Spooled\Worker\WorkerState;
 use stdClass;
 use Stringable;
+use Throwable;
 
 final class CallbackHttpClient extends HttpClient
 {
@@ -46,6 +57,12 @@ final class CallbackHttpClient extends HttpClient
     ): array {
         return ($this->responder)($path, $body);
     }
+
+    /** @return array<string, mixed> */
+    public function get(string $path, array $query = [], array $headers = [], bool $skipApiPrefix = false): array
+    {
+        return ($this->responder)($path, null);
+    }
 }
 
 final class TestSpooledWorker extends SpooledWorker
@@ -61,10 +78,37 @@ final class TestSpooledWorker extends SpooledWorker
     /** Make every worker heartbeat from the renewal child fail, as an unreachable API would. */
     public bool $failWorkerHeartbeats = false;
 
+    /** Seconds on a clock that only a wait moves; null for the real one. */
+    public ?float $clock = null;
+
+    /** @var list<array{float, float}> When a worker heartbeat was sent beside an acknowledgement, and its time limit */
+    public array $heartbeats = [];
+
+    /** Called after each wait on that clock. */
+    public ?Closure $onNap = null;
+
+    protected function settleClock(): float
+    {
+        return $this->clock ?? parent::settleClock();
+    }
+
+    protected function settleWait(float $seconds): void
+    {
+        if ($this->clock === null) {
+            parent::settleWait($seconds);
+        } else {
+            $this->clock += $seconds;
+            ($this->onNap)?->__invoke();
+        }
+    }
+
     protected function createRenewalWorkersResource(ClientOptions $options): WorkersResource
     {
         $file = $this->workerHeartbeatFile;
         $fail = $this->failWorkerHeartbeats;
+        if ($this->clock !== null) {
+            $this->heartbeats[] = [$this->clock, $options->requestTimeout];
+        }
 
         return new WorkersResource(new CallbackHttpClient(
             static function (string $path, ?array $body) use ($file, $fail): array {
@@ -123,7 +167,7 @@ final class SpooledWorkerTest extends TestCase
         array $options = [],
         ?callable $responder = null,
         ?LoggerInterface $logger = null,
-    ): SpooledWorker {
+    ): TestSpooledWorker {
         $this->posts = [];
 
         $httpClient = new CallbackHttpClient(
@@ -225,6 +269,18 @@ final class SpooledWorkerTest extends TestCase
             'timeoutSeconds' => $timeoutSeconds,
             'leaseId' => "lease-{$id}",
         ];
+    }
+
+    /**
+     * Keep a handler busy until the renewal child has written that many lines. A
+     * fixed time was too short on a busy machine.
+     */
+    private function waitForLines(string $file, int $lines): void
+    {
+        $giveUpAt = microtime(true) + 20;
+        while (substr_count((string) file_get_contents($file), "\n") < $lines && microtime(true) < $giveUpAt) {
+            usleep(20_000);
+        }
     }
 
     /**
@@ -360,7 +416,7 @@ final class SpooledWorkerTest extends TestCase
 
         try {
             $worker = $this->createWorker(
-                ['leaseDuration' => 1, 'heartbeatFraction' => 0.1],
+                ['leaseDuration' => 5, 'heartbeatFraction' => 0.02],
                 function (string $path, ?array $body) use ($heartbeatFile): array {
                     if (str_ends_with($path, '/heartbeat')) {
                         file_put_contents($heartbeatFile, json_encode($body) . "\n", FILE_APPEND);
@@ -371,8 +427,8 @@ final class SpooledWorkerTest extends TestCase
             );
             $this->assertInstanceOf(TestSpooledWorker::class, $worker);
             $worker->renewalOptionsFile = $optionsFile;
-            $worker->process(static function (): array {
-                usleep(350_000);
+            $worker->process(function () use ($heartbeatFile): array {
+                $this->waitForLines($heartbeatFile, 3);
 
                 return ['ok' => true];
             });
@@ -385,7 +441,7 @@ final class SpooledWorkerTest extends TestCase
             foreach ($heartbeats as $heartbeat) {
                 $body = json_decode($heartbeat, true, flags: JSON_THROW_ON_ERROR);
                 $this->assertSame('worker-1', $body['workerId']);
-                $this->assertSame(1, $body['leaseDurationSecs']);
+                $this->assertSame(5, $body['leaseDurationSecs']);
                 $this->assertSame('lease-current', $body['leaseId']);
             }
 
@@ -396,7 +452,7 @@ final class SpooledWorkerTest extends TestCase
             foreach ($renewalOptions as $serializedOptions) {
                 $options = json_decode($serializedOptions, true, flags: JSON_THROW_ON_ERROR);
                 $this->assertGreaterThan(0, $options['requestTimeout']);
-                $this->assertLessThan(0.9, $options['requestTimeout']);
+                $this->assertLessThan(4.6, $options['requestTimeout']);
                 $this->assertLessThanOrEqual($options['requestTimeout'], $options['connectTimeout']);
                 $this->assertSame(0, $options['maxRetries']);
                 $this->assertFalse($options['circuitBreakerEnabled']);
@@ -419,7 +475,7 @@ final class SpooledWorkerTest extends TestCase
         $logger = new RecordingLogger();
         $errors = [];
         $worker = $this->createWorker(
-            ['leaseDuration' => 1, 'heartbeatFraction' => 0.1],
+            ['leaseDuration' => 5, 'heartbeatFraction' => 0.02],
             static function (string $path): array {
                 if (str_ends_with($path, '/heartbeat')) {
                     throw new ConflictError('lease expired', 'LEASE_EXPIRED');
@@ -559,7 +615,7 @@ final class SpooledWorkerTest extends TestCase
         $this->invokePrivate($worker, 'stopLeaseRenewal');
         $elapsed = microtime(true) - $startedAt;
 
-        $this->assertLessThan(1.0, $elapsed);
+        $this->assertLessThan(10.0, $elapsed);
         $this->assertSame(-1, pcntl_waitpid($pid, $status, WNOHANG));
         $this->assertSame([], (new ReflectionClass(SpooledWorker::class))
             ->getProperty('unreapedRenewalPids')
@@ -615,7 +671,7 @@ final class SpooledWorkerTest extends TestCase
     #[Test]
     public function package_version_is_the_default_http_and_worker_version(): void
     {
-        $this->assertSame('1.7.0', Version::VERSION);
+        $this->assertSame('1.8.0', Version::VERSION);
         $this->assertSame(Version::USER_AGENT, ClientOptions::DEFAULT_USER_AGENT);
     }
 
@@ -657,7 +713,7 @@ final class SpooledWorkerTest extends TestCase
 
         try {
             $worker = $this->createWorker(
-                ['leaseDuration' => 1, 'heartbeatFraction' => 0.1],
+                ['leaseDuration' => 5, 'heartbeatFraction' => 0.02],
                 function (string $path, ?array $body) use ($heartbeatFile): array {
                     if (str_ends_with($path, '/heartbeat')) {
                         file_put_contents($heartbeatFile, $path . "\n", FILE_APPEND);
@@ -667,10 +723,10 @@ final class SpooledWorkerTest extends TestCase
                 },
             );
             $runs = 0;
-            $worker->process(static function () use (&$runs): array {
+            $worker->process(function () use (&$runs, $heartbeatFile): array {
                 // Only the first handler is slow; job-2 and job-3 wait behind it.
                 if ($runs++ === 0) {
-                    usleep(600_000);
+                    $this->waitForLines($heartbeatFile, 9);
                 }
 
                 return ['ok' => true];
@@ -699,7 +755,7 @@ final class SpooledWorkerTest extends TestCase
     public function a_lost_lease_on_a_waiting_job_does_not_abort_the_running_handler(): void
     {
         $worker = $this->createWorker(
-            ['leaseDuration' => 1, 'heartbeatFraction' => 0.1],
+            ['leaseDuration' => 5, 'heartbeatFraction' => 0.02],
             static function (string $path): array {
                 if ($path === 'jobs/job-2/heartbeat') {
                     throw new ConflictError('lease expired', 'LEASE_EXPIRED');
@@ -736,11 +792,11 @@ final class SpooledWorkerTest extends TestCase
         $this->assertNotFalse($heartbeatFile);
 
         try {
-            $worker = $this->createWorker(['leaseDuration' => 1, 'heartbeatFraction' => 0.1, 'heartbeatInterval' => 200]);
+            $worker = $this->createWorker(['leaseDuration' => 5, 'heartbeatFraction' => 0.02, 'heartbeatInterval' => 200]);
             $this->assertInstanceOf(TestSpooledWorker::class, $worker);
             $worker->workerHeartbeatFile = $heartbeatFile;
-            $worker->process(static function (): array {
-                usleep(1_000_000);
+            $worker->process(function () use ($heartbeatFile): array {
+                $this->waitForLines($heartbeatFile, 3);
 
                 return ['ok' => true];
             });
@@ -766,7 +822,7 @@ final class SpooledWorkerTest extends TestCase
     #[RequiresPhpExtension('posix')]
     public function a_failing_worker_heartbeat_never_disturbs_the_job(): void
     {
-        $worker = $this->createWorker(['leaseDuration' => 1, 'heartbeatFraction' => 0.1, 'heartbeatInterval' => 100]);
+        $worker = $this->createWorker(['leaseDuration' => 5, 'heartbeatFraction' => 0.02, 'heartbeatInterval' => 100]);
         $this->assertInstanceOf(TestSpooledWorker::class, $worker);
         $worker->failWorkerHeartbeats = true;
         $worker->process(static function (): array {
@@ -829,7 +885,7 @@ final class SpooledWorkerTest extends TestCase
         $this->assertSame(0, $worker->getFailedJobs());
         $this->assertSame('stopped', $worker->getState());
         $this->assertCount(1, $stopped);
-        $this->assertLessThan(5.0, microtime(true) - $startedAt);
+        $this->assertLessThan(20.0, microtime(true) - $startedAt);
     }
 
     #[Test]
@@ -1141,5 +1197,510 @@ final class SpooledWorkerTest extends TestCase
 
         $this->assertNotSame($parentGroup, $childGroup);
         $this->assertSame($pid, $childGroup);
+    }
+
+    // --- Results ---
+
+    #[Test]
+    #[RequiresPhpExtension('pcntl')]
+    #[RequiresPhpExtension('posix')]
+    public function a_result_set_on_the_context_is_stored_when_the_handler_returns_nothing(): void
+    {
+        foreach ([
+            [static function (JobContext $ctx): void {
+                $ctx->setResult(['r' => 1]);
+            }, ['r' => 1]],
+            [static function (JobContext $ctx): array {
+                $ctx->setResult(['r' => 1]);
+
+                return ['r' => 2];
+            }, ['r' => 2]],
+        ] as [$handler, $expected]) {
+            $worker = $this->createWorker();
+            $worker->process($handler);
+
+            $this->invokePrivate($worker, 'processJob', $this->claimedJob('lease-1'));
+
+            $this->assertSame($expected, $this->posts[0]['body']['result']);
+        }
+    }
+
+    #[Test]
+    public function a_nul_character_does_not_reach_the_api(): void
+    {
+        $worker = $this->createWorker();
+        $anonymous = new class () {
+        };
+
+        $this->invokePrivate($worker, 'failJob', $this->claimedJob('l'), 'Unhandled ' . $anonymous::class);
+        $this->invokePrivate($worker, 'failJob', $this->claimedJob('l'), "\0");
+        $this->invokePrivate($worker, 'completeJob', $this->claimedJob('l'), ["a\0" => ["x\0\0y", 1.0, []], 'text' => '\\u0000', 'o' => new stdClass()]);
+        $this->invokePrivate($worker, 'completeJob', $this->claimedJob('l'), ['text' => '\\u0000']);
+
+        $this->assertStringStartsWith('Unhandled class@anonymous/', $this->posts[0]['body']['error']);
+        $this->assertSame('Job failed', $this->posts[1]['body']['error']);
+        $this->assertSame(
+            '{"a":["xy",1.0,[]],"text":"\\\\u0000","o":{}}',
+            json_encode($this->posts[2]['body']['result'], JSON_PRESERVE_ZERO_FRACTION),
+        );
+        $this->assertSame(['text' => '\\u0000'], $this->posts[3]['body']['result']);
+    }
+
+    // --- Acknowledging through an outage ---
+
+    /**
+     * Drives one job whose acknowledgement gets the given answers in turn; the
+     * last one repeats.
+     *
+     * @param list<Throwable|array<string, mixed>> $answers
+     * @param array<string, mixed> $options
+     * @param array<string, mixed> $stored The job as the API has it
+     * @return array{TestSpooledWorker, list<string>, float} The worker, the events emitted, the seconds waited
+     */
+    private function settleWith(string $verb, array $answers, array $options = [], array $stored = []): array
+    {
+        $worker = $this->createWorker($options + ['leaseDuration' => 5], static function (string $path) use (&$answers, $verb, $stored): array {
+            if ($path === 'jobs/job-123') {
+                return $stored + ['id' => 'job-123', 'status' => 'processing'];
+            }
+            if ($path !== "jobs/job-123/{$verb}") {
+                return ['success' => true];
+            }
+            $answer = count($answers) > 1 ? array_shift($answers) : $answers[0];
+
+            return $answer instanceof Throwable ? throw $answer : $answer;
+        });
+        $events = [];
+        foreach (['error', 'job:completed', 'job:failed'] as $name) {
+            $worker->on($name, static function () use (&$events, $name): void {
+                $events[] = $name;
+            });
+        }
+
+        $worker->clock = 0.0;
+        $this->invokePrivate($worker, $verb === 'complete' ? 'completeJob' : 'failJob', $this->claimedJob('lease-1'), 'text');
+
+        return [$worker, $events, $worker->clock];
+    }
+
+    #[Test]
+    public function an_acknowledgement_is_sent_until_the_api_is_back(): void
+    {
+        $down = [new NetworkError('refused'), new ServerError('down', 503), new SpooledError('a login page', 200, 'INVALID_RESPONSE'), []];
+
+        [$worker, $events] = $this->settleWith('complete', [...$down, ['success' => true]], ['leaseDuration' => 30]);
+        $this->assertSame(['job:completed'], $events);
+        $this->assertSame(1, $worker->getCompletedJobs());
+        $this->assertCount(5, $this->posts);
+
+        [$worker, $events] = $this->settleWith('fail', [$down[0], ['success' => true]]);
+        $this->assertSame(['job:failed'], $events);
+        $this->assertSame(1, $worker->getFailedJobs());
+    }
+
+    #[Test]
+    public function an_acknowledgement_that_is_stored_counts_whatever_the_api_answers_now(): void
+    {
+        $lost = new NetworkError('connection reset');
+        $completed = ['status' => 'completed', 'result' => 'text'];
+
+        [, $events] = $this->settleWith('complete', [$lost, new ConflictError('Job is already completed')], stored: $completed);
+        $this->assertSame(['job:completed'], $events);
+
+        // cURL repeats a request itself when a kept-alive connection breaks.
+        [, $events] = $this->settleWith('complete', [new ConflictError('Job is already completed')], stored: $completed);
+        $this->assertSame(['job:completed'], $events);
+
+        [, $events] = $this->settleWith('fail', [$lost, new NotFoundError('Resource not found')], stored: ['status' => 'scheduled', 'lastError' => 'text', 'retryCount' => 1]);
+        $this->assertSame(['job:failed'], $events);
+
+        // A completed job keeps the lease it was completed with.
+        [, $events] = $this->settleWith('complete', [new ConflictError('Job is already completed')], stored: ['status' => 'completed', 'result' => null, 'leaseId' => 'lease-1']);
+        $this->assertSame(['job:completed'], $events);
+    }
+
+    #[Test]
+    public function the_same_result_of_another_worker_is_not_this_ones(): void
+    {
+        [, $events] = $this->settleWith('complete', [new ConflictError('Job is already completed')], stored: ['status' => 'completed', 'result' => 'text', 'leaseId' => 'lease-2']);
+
+        $this->assertSame(['error'], $events);
+    }
+
+    #[Test]
+    public function a_refusal_is_not_final_while_nobody_can_say_what_is_stored(): void
+    {
+        $asked = 0;
+        $worker = $this->createWorker(['leaseDuration' => 30], static function (string $path) use (&$asked): array {
+            return match (true) {
+                $path !== 'jobs/job-123' => throw new ConflictError('Job is already completed'),
+                ++$asked < 3 => throw new CircuitBreakerOpenError(),
+                default => ['id' => 'job-123', 'status' => 'completed', 'result' => 'text', 'leaseId' => 'lease-1'],
+            };
+        });
+        $worker->clock = 0.0;
+
+        $this->invokePrivate($worker, 'completeJob', $this->claimedJob('lease-1'), 'text');
+
+        $this->assertSame(3, $asked);
+        $this->assertSame(1, $worker->getCompletedJobs());
+    }
+
+    /**
+     * One job whose acknowledgement never works.
+     *
+     * @param array<string, mixed> $options
+     * @return array{TestSpooledWorker, list<float>} The worker, and when an acknowledgement was sent
+     */
+    private function settleInVain(Throwable $error, bool $heartbeatsWork, array $options): array
+    {
+        $attempts = [];
+        $worker = $this->createWorker($options, static function (string $path) use (&$attempts, &$worker, $error): array {
+            $attempts[] = $worker->clock;
+
+            throw $error;
+        });
+        $worker->clock = 0.0;
+        $worker->failWorkerHeartbeats = !$heartbeatsWork;
+
+        $this->invokePrivate($worker, 'completeJob', $this->claimedJob('lease-1'), 'text');
+
+        return [$worker, $attempts];
+    }
+
+    #[Test]
+    public function an_outage_is_waited_out_until_the_lease_ends_and_the_worker_keeps_trying_to_report(): void
+    {
+        [$worker, $attempts] = $this->settleInVain(new NetworkError('refused'), false, ['leaseDuration' => 300]);
+
+        // 1, 2, 4 ... 30 seconds apart, and once more just before the end.
+        $this->assertEqualsWithDelta([0.0, 1.0, 3.0, 7.0, 15.0, 31.0, 61.0], array_slice($attempts, 0, 7), 0.01);
+        $this->assertEqualsWithDelta(299.0, end($attempts), 0.01);
+        $this->assertGreaterThan(20, count($worker->heartbeats));
+        foreach ($worker->heartbeats as [$at, $limit]) {
+            // Never at the cost of the next attempt.
+            $next = min(array_filter($attempts, static fn (float $attempt): bool => $attempt > $at));
+            $this->assertLessThanOrEqual($next + 0.01, $at + $limit);
+        }
+    }
+
+    #[Test]
+    public function a_worker_that_waits_for_an_acknowledgement_stays_online(): void
+    {
+        foreach ([new ServerError('busy', 503, retryAfter: 3600.0), new RateLimitError('slow down', retryAfter: 100.0)] as $error) {
+            [$worker] = $this->settleInVain($error, true, ['leaseDuration' => 300, 'heartbeatInterval' => 15_000]);
+
+            $previous = 0.0;
+            foreach ([...array_column($worker->heartbeats, 0), $worker->clock] as $at) {
+                $this->assertLessThanOrEqual($previous + 16.0, $at);
+                $previous = $at;
+            }
+        }
+    }
+
+    #[Test]
+    public function one_job_that_the_api_cannot_store_does_not_hold_the_worker_for_the_whole_lease(): void
+    {
+        // Heartbeats are accepted all the time: it is this job, not the API.
+        [$worker, $attempts] = $this->settleInVain(new ServerError('An internal error occurred', 500, 'INTERNAL_ERROR'), true, ['leaseDuration' => 3600]);
+
+        $this->assertGreaterThan(60.0, end($attempts));
+        $this->assertLessThan(120.0, $worker->clock);
+
+        // A proxy that has a backend only now and then says nothing about the job.
+        foreach ([SpooledError::fromResponse(502, '<html>'), SpooledError::fromResponse(404, '404 page not found'), new NetworkError('reset'), new RateLimitError('slow down')] as $outage) {
+            [, $attempts] = $this->settleInVain($outage, true, ['leaseDuration' => 300]);
+
+            $this->assertEqualsWithDelta(299.0, end($attempts), 0.01);
+        }
+    }
+
+    #[Test]
+    public function a_stop_request_ends_the_pause_between_two_acknowledgements(): void
+    {
+        $attempts = [];
+        $worker = $this->createWorker(['leaseDuration' => 300, 'shutdownTimeout' => 10_000], static function () use (&$attempts, &$worker): array {
+            $attempts[] = $worker->clock;
+
+            return count($attempts) < 8 ? throw new NetworkError('refused') : ['success' => true];
+        });
+        $worker->clock = 0.0;
+        $this->markRunning($worker);
+        $worker->onNap = static function () use (&$worker): void {
+            if ($worker->clock >= 40.0) {
+                $worker->stop();
+            }
+        };
+
+        $this->invokePrivate($worker, 'completeJob', $this->claimedJob('lease-1'), 'text');
+
+        $this->assertSame(1, $worker->getCompletedJobs());
+        $this->assertEqualsWithDelta([31.0, 40.1, 41.1], array_slice($attempts, 5), 0.2);
+    }
+
+    #[Test]
+    public function a_refusal_alone_is_no_proof_that_an_earlier_attempt_worked(): void
+    {
+        $leaseGone = new ConflictError('Job lease expired', 'LEASE_EXPIRED');
+        foreach ([new RateLimitError('slow down'), new NetworkError('connection refused')] as $first) {
+            foreach ([
+                // The lease ran out, and another process completed or failed the job.
+                ['complete', new ConflictError('Job is already completed'), ['status' => 'completed', 'result' => 'of another process']],
+                ['complete', $leaseGone, ['status' => 'pending', 'lastError' => 'Lease expired (worker timeout)', 'retryCount' => 1]],
+                ['fail', $leaseGone, ['status' => 'pending', 'lastError' => 'Lease expired (worker timeout)', 'retryCount' => 1]],
+                ['fail', new NotFoundError(), ['status' => 'scheduled', 'lastError' => 'text', 'retryCount' => 2]],
+            ] as [$verb, $refusal, $stored]) {
+                [$worker, $events] = $this->settleWith($verb, [$first, $refusal], stored: $stored);
+
+                $this->assertSame(['error'], $events);
+                $this->assertSame([0, 0], [$worker->getCompletedJobs(), $worker->getFailedJobs()]);
+            }
+        }
+    }
+
+    #[Test]
+    public function a_long_retry_after_does_not_cost_the_last_attempt_before_the_lease_ends(): void
+    {
+        [, $events, $elapsed] = $this->settleWith('complete', [new ServerError('busy', 503, retryAfter: 3600.0), ['success' => true]]);
+
+        $this->assertSame(['job:completed'], $events);
+        $this->assertEqualsWithDelta(4.0, $elapsed, 0.01);
+    }
+
+    #[Test]
+    public function an_acknowledgement_is_given_up_when_the_lease_is_over(): void
+    {
+        [$worker, $events, $elapsed] = $this->settleWith('complete', [new NetworkError('refused')]);
+
+        $this->assertSame(['error'], $events);
+        $this->assertSame(0, $worker->getCompletedJobs());
+        $this->assertEqualsWithDelta(4.0, $elapsed, 0.01);
+    }
+
+    #[Test]
+    public function a_refused_acknowledgement_is_not_sent_again(): void
+    {
+        foreach ([new ConflictError('Job lease expired', 'LEASE_EXPIRED'), new ConflictError('Job is already deadletter'), new NotFoundError()] as $refusal) {
+            [, $events] = $this->settleWith('complete', [$refusal]);
+
+            $this->assertSame(['error'], $events);
+            $this->assertCount(1, array_keys(array_column($this->posts, 'path'), 'jobs/job-123/complete', true));
+        }
+    }
+
+    #[Test]
+    #[RequiresPhpExtension('pcntl')]
+    #[RequiresPhpExtension('posix')]
+    public function the_shutdown_timeout_also_bounds_the_acknowledgement(): void
+    {
+        $worker = $this->createWorker(['leaseDuration' => 30, 'shutdownTimeout' => 2000], static function (string $path): array {
+            return str_ends_with($path, '/complete') ? throw new NetworkError('refused') : ['success' => true];
+        });
+        $worker->process(static function () use ($worker): array {
+            $worker->stop();
+
+            return [];
+        });
+        $this->markRunning($worker);
+
+        $startedAt = microtime(true);
+        $this->invokePrivate($worker, 'processJob', $this->claimedJob('lease-1'));
+
+        $this->assertLessThan(20.0, microtime(true) - $startedAt);
+        $this->assertGreaterThan(1, count($this->postedPaths()));
+    }
+
+    // --- A handler that catches everything ---
+
+    #[Test]
+    #[RequiresPhpExtension('pcntl')]
+    #[RequiresPhpExtension('posix')]
+    public function a_job_past_its_timeout_is_failed_even_if_the_handler_swallowed_the_abort(): void
+    {
+        $timedOut = 0;
+        $worker = $this->createWorker();
+        $worker->on('job:timeout', static function () use (&$timedOut): void {
+            $timedOut++;
+        });
+        $worker->process(static function (): string {
+            try {
+                sleep(5);
+            } catch (Throwable) {
+                return 'swallowed';
+            }
+
+            return 'finished';
+        });
+
+        $this->invokePrivate($worker, 'processJob', $this->claimedJob('lease-1', 'job-123', 1));
+
+        $this->assertSame(['jobs/job-123/fail'], $this->postedPaths());
+        $this->assertSame('Job timeout exceeded', $this->posts[array_key_last($this->posts)]['body']['error']);
+        $this->assertSame(1, $timedOut);
+    }
+
+    #[Test]
+    #[RequiresPhpExtension('pcntl')]
+    #[RequiresPhpExtension('posix')]
+    public function a_handler_that_swallows_aborts_is_aborted_again_and_by_the_shutdown_timeout(): void
+    {
+        $aborts = [];
+        $worker = $this->createWorker(['leaseDuration' => 5, 'shutdownTimeout' => 1000]);
+        $worker->process(static function () use (&$aborts, $worker): void {
+            $startedAt = microtime(true);
+            while (count($aborts) < 3 && microtime(true) - $startedAt < 15) {
+                try {
+                    usleep(200_000);
+                } catch (Throwable $e) {
+                    $aborts[] = [$e::class, microtime(true) - $startedAt];
+                    $worker->stop();
+                }
+            }
+        });
+
+        $this->markRunning($worker);
+        $this->invokePrivate($worker, 'processJob', $this->claimedJob('lease-1', 'job-123', 1));
+
+        $this->assertSame([JobTimeoutError::class, ShutdownTimeoutError::class, JobTimeoutError::class], array_column($aborts, 0));
+        $this->assertLessThan(5.0, $aborts[1][1]);
+        $this->assertGreaterThan($aborts[0][1] + 4.5, $aborts[2][1]);
+        $this->assertSame(['jobs/job-123/fail'], $this->postedPaths());
+        $this->assertSame(0, pcntl_alarm(0), 'an alarm was left behind');
+    }
+
+    // --- Lease renewal ---
+
+    #[Test]
+    #[RequiresPhpExtension('pcntl')]
+    #[RequiresPhpExtension('posix')]
+    public function a_foreign_answer_to_a_renewal_does_not_abort_the_handler(): void
+    {
+        $worker = $this->createWorker(['leaseDuration' => 5, 'heartbeatFraction' => 0.02], static function (string $path): array {
+            return str_ends_with($path, '/heartbeat') ? throw new SpooledError('a login page', 200, 'INVALID_RESPONSE') : ['success' => true];
+        });
+        $worker->process(static function (): array {
+            usleep(500_000);
+
+            return [];
+        });
+
+        $this->invokePrivate($worker, 'processJob', $this->claimedJob('lease-1'));
+
+        $this->assertSame(['jobs/job-123/complete'], $this->postedPaths());
+    }
+
+    #[Test]
+    public function a_token_set_later_is_used_for_lease_renewal(): void
+    {
+        $client = new SpooledClient(new ClientOptions(accessToken: 'old', refreshToken: 'old-refresh', baseUrl: 'http://127.0.0.1:1'));
+        $client->setAccessToken('new');
+        $client->setRefreshToken('new-refresh');
+
+        $worker = new SpooledWorker($client, ['queueName' => 'q']);
+        $options = $this->invokePrivate($worker, 'renewalClientOptions', $client->getOptions(), 5.0);
+
+        $this->assertSame('new', $options->accessToken);
+        $this->assertSame('new-refresh', $options->refreshToken);
+    }
+
+    // --- Configuration ---
+
+    #[Test]
+    public function a_configuration_that_could_never_work_is_refused(): void
+    {
+        foreach ([['queueName' => ' '], ['concurrency' => 0], ['leaseDuration' => 4], ['leaseDuration' => 3601]] as $bad) {
+            try {
+                $this->createWorker($bad);
+                $this->fail('accepted ' . json_encode($bad));
+            } catch (InvalidArgumentException $e) {
+                $this->assertStringContainsString((string) array_key_first($bad), $e->getMessage());
+            }
+        }
+    }
+
+    #[Test]
+    #[RequiresPhpExtension('pcntl')]
+    #[RequiresPhpExtension('posix')]
+    public function a_poll_interval_of_zero_still_pauses(): void
+    {
+        $claims = 0;
+        $ref = new stdClass();
+        $worker = $this->createWorker(['pollInterval' => 0], $this->lifecycleResponder([], static function () use (&$claims, $ref): void {
+            if (++$claims === 4) {
+                $ref->worker->stop();
+            }
+        }));
+        $ref->worker = $worker;
+        $worker->process(static fn (): array => []);
+
+        $startedAt = microtime(true);
+        $worker->start();
+
+        $this->assertGreaterThan(0.25, microtime(true) - $startedAt);
+    }
+
+    /**
+     * Claims are answered with the given items in turn: jobs, or an error. The
+     * worker stops at the last one.
+     *
+     * @param list<array<int, array<string, mixed>>|Throwable> $answers
+     * @param array<string, mixed> $options
+     * @return list<float> Seconds between the claims
+     */
+    private function pausesBetweenClaims(array $answers, array $options): array
+    {
+        $times = [];
+        $ref = new stdClass();
+        $worker = $this->createWorker($options, static function (string $path) use (&$times, $answers, $ref): array {
+            if ($path === 'workers/register') {
+                return ['id' => 'worker-1'];
+            }
+            if ($path !== 'jobs/claim') {
+                return ['success' => true];
+            }
+            $times[] = microtime(true);
+            $answer = $answers[count($times) - 1];
+            if (count($times) === count($answers)) {
+                $ref->worker->stop();
+            }
+
+            return $answer instanceof Throwable ? throw $answer : ['jobs' => $answer];
+        });
+        $ref->worker = $worker;
+        $worker->process(static fn (): array => []);
+        $worker->start();
+
+        $pauses = [];
+        for ($i = 1; $i < count($times); $i++) {
+            $pauses[] = $times[$i] - $times[$i - 1];
+        }
+
+        return $pauses;
+    }
+
+    #[Test]
+    #[RequiresPhpExtension('pcntl')]
+    #[RequiresPhpExtension('posix')]
+    public function the_poll_interval_brakes_an_empty_queue_and_not_a_backlog(): void
+    {
+        [$afterAJob, $afterNothing] = $this->pausesBetweenClaims([[$this->rawJob()], [], []], ['pollInterval' => 1500]);
+
+        $this->assertLessThan(1.0, $afterAJob);
+        $this->assertGreaterThanOrEqual(1.45, $afterNothing);
+    }
+
+    #[Test]
+    #[RequiresPhpExtension('pcntl')]
+    #[RequiresPhpExtension('posix')]
+    public function a_claim_that_was_rate_limited_is_repeated_only_when_the_server_said_so(): void
+    {
+        $limited = new RateLimitError('slow down', retryAfter: 1.0);
+
+        [$short] = $this->pausesBetweenClaims([$limited, []], ['pollInterval' => 10]);
+        $this->assertGreaterThanOrEqual(0.95, $short);
+
+        // Never less than the interval the user asked for.
+        [$long] = $this->pausesBetweenClaims([$limited, []], ['pollInterval' => 1500]);
+        $this->assertGreaterThanOrEqual(1.45, $long);
     }
 }

@@ -8,6 +8,7 @@ use Spooled\Types\Queue;
 use Spooled\Types\QueueList;
 use Spooled\Types\QueueStats;
 use Spooled\Types\SuccessResponse;
+use Spooled\Util\PathSegment;
 
 /**
  * Queues resource for managing queues.
@@ -15,7 +16,10 @@ use Spooled\Types\SuccessResponse;
 final class QueuesResource extends BaseResource
 {
     /**
-     * List all queues.
+     * List queues.
+     *
+     * The API returns the first 100 by name and has no filters or paging:
+     * `$params` change nothing.
      *
      * @param array<string, mixed> $params
      */
@@ -31,7 +35,7 @@ final class QueuesResource extends BaseResource
      */
     public function get(string $name): Queue
     {
-        $response = $this->httpClient->get("queues/{$name}");
+        $response = $this->httpClient->get('queues/' . PathSegment::name($name, 'queue name'));
 
         return Queue::fromArray($response);
     }
@@ -43,7 +47,7 @@ final class QueuesResource extends BaseResource
      */
     public function updateConfig(string $name, array $config): Queue
     {
-        $response = $this->httpClient->put("queues/{$name}/config", $config);
+        $response = $this->httpClient->put('queues/' . PathSegment::name($name, 'queue name') . '/config', $config);
 
         return Queue::fromArray($response);
     }
@@ -53,7 +57,7 @@ final class QueuesResource extends BaseResource
      */
     public function getStats(string $name): QueueStats
     {
-        $response = $this->httpClient->get("queues/{$name}/stats");
+        $response = $this->httpClient->get('queues/' . PathSegment::name($name, 'queue name') . '/stats');
 
         return QueueStats::fromArray($response);
     }
@@ -67,7 +71,7 @@ final class QueuesResource extends BaseResource
     {
         // Ensure we send an object, not an array (for Rust serde deserialization)
         $body = empty($options) ? ['reason' => null] : $options;
-        $response = $this->httpClient->post("queues/{$name}/pause", $body);
+        $response = $this->httpClient->post('queues/' . PathSegment::name($name, 'queue name') . '/pause', $body);
 
         return Queue::fromArray($response);
     }
@@ -78,7 +82,7 @@ final class QueuesResource extends BaseResource
     public function resume(string $name): Queue
     {
         // Resume endpoint doesn't require a body
-        $response = $this->httpClient->post("queues/{$name}/resume");
+        $response = $this->httpClient->post('queues/' . PathSegment::name($name, 'queue name') . '/resume');
 
         return Queue::fromArray($response);
     }
@@ -92,7 +96,7 @@ final class QueuesResource extends BaseResource
     public function delete(string $name, bool $deleteJobs = false): SuccessResponse
     {
         $query = $deleteJobs ? ['delete_jobs' => 'true'] : [];
-        $response = $this->httpClient->delete("queues/{$name}", $query);
+        $response = $this->deleteRow('queues/' . PathSegment::name($name, 'queue name'), $query);
 
         return SuccessResponse::fromArray($response);
     }

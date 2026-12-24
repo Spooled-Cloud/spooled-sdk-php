@@ -64,14 +64,11 @@ When both values are configured, the tag-triggered GitHub Actions workflow attem
 
 2. **Create and push a version tag from the release commit**:
    ```bash
-   # For a stable release
-   git tag v1.7.0
-   git push origin v1.7.0
-   
-   # For a pre-release
-   git tag v1.7.0-beta.1
-   git push origin v1.7.0-beta.1
+   git tag vX.Y.Z
+   git push origin vX.Y.Z
    ```
+
+   Only `vX.Y.Z` works: the workflow refuses a pre-release tag such as `vX.Y.Z-beta.1`.
 
 3. **The tag-triggered `Release` workflow will**:
    - Run PHPStan, code-style checks, and the unit test script on PHP 8.2.
@@ -91,7 +88,8 @@ These checks are non-blocking operational guidance for release preparation. The 
 - [ ] `CHANGELOG.md` contains `## [X.Y.Z] - YYYY-MM-DD`.
 - [ ] Release-specific references in `README.md`, `docs/configuration.md`, `docs/workers.md`, tests, and this guide are synchronized or intentionally version-neutral.
 - [ ] `composer validate --strict`, `composer format:check`, `composer analyse`, and `composer test` succeed.
-- [ ] `composer install` from the committed lock succeeds, and any intentional dependency change has an updated `composer.lock`.
+- [ ] `composer update` resolves on the oldest supported PHP. There is no `composer.lock` in the repository: applications resolve the dependencies of a library themselves.
+- [ ] `git archive HEAD | tar -t` lists no tests, scripts or CI files (see `.gitattributes`).
 - [ ] The checked-in gRPC stubs match the intended backend proto. Record the backend commit, proto SHA-256, `protoc --version`, and `grpc_php_plugin` version used to generate them.
 - [ ] The generated gRPC classes load with the minimum supported PHP, `grpc/grpc`, and `google/protobuf` versions.
 - [ ] `git diff --exit-code` is clean after all generation and validation steps.
@@ -114,20 +112,16 @@ Follow [Semantic Versioning](https://semver.org/):
 - **MINOR** (1.0.0 → 1.1.0): New features, backwards compatible
 - **PATCH** (1.0.0 → 1.0.1): Bug fixes, backwards compatible
 
-Pre-release versions:
-- `v1.0.0-alpha.1` - Early development
-- `v1.0.0-beta.1` - Feature complete, testing
-- `v1.0.0-rc.1` - Release candidate
-
 ### Manual Release (Emergency)
 
 If GitHub Actions fails, you can trigger a Packagist update manually:
 
 ```bash
 # Using curl
-curl -XPOST -H'content-type:application/json' \
-  'https://packagist.org/api/update-package?username=YOUR_USERNAME&apiToken=YOUR_TOKEN' \
-  -d'{"repository":{"url":"https://github.com/spooled-cloud/spooled-sdk-php"}}'
+curl -X POST 'https://packagist.org/api/update-package' \
+  -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer YOUR_USERNAME:YOUR_TOKEN' \
+  -d '{"repository":{"url":"https://github.com/spooled-cloud/spooled-sdk-php"}}'
 ```
 
 Or go to your package page on Packagist and click **"Update"**.
@@ -141,7 +135,7 @@ After releasing:
 3. **Verify the version**: The new version should appear within a few minutes.
 4. **Test the exact release in a clean directory**:
    ```bash
-   composer require spooled-cloud/spooled:1.7.0
+   composer require spooled-cloud/spooled:X.Y.Z
    php -r "require 'vendor/autoload.php'; echo Spooled\\Version::VERSION, PHP_EOL;"
    ```
 
@@ -168,15 +162,14 @@ composer validate --strict
 
 ### Tag not triggering release
 
-Ensure your tag matches the pattern `v*.*.*`:
+The tag must have the form `vX.Y.Z`:
 ```bash
 # Correct
 git tag v1.0.0
-git tag v2.1.3-beta.1
 
-# Wrong (won't trigger)
-git tag 1.0.0
-git tag release-1.0.0
+# Wrong
+git tag 1.0.0           # does not trigger the workflow
+git tag v2.1.3-beta.1   # triggers it, and the workflow refuses it
 ```
 
 ## Links

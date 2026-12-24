@@ -9,6 +9,7 @@ use Spooled\Errors\UnsupportedOperationError;
 use Spooled\Types\CustomWebhookResponse;
 use Spooled\Types\InboundWebhookDeliveryList;
 use Spooled\Util\ListQuery;
+use Spooled\Util\PathSegment;
 
 /**
  * Webhook ingestion resource for ingesting webhooks from various sources.
@@ -34,7 +35,7 @@ final class WebhookIngestionResource extends BaseResource
             $headers['X-Forwarded-Proto'] = (string) $opts['forwardedProto'];
         }
 
-        $response = $this->httpClient->post("webhooks/{$orgId}/custom", $params, headers: $headers);
+        $response = $this->httpClient->post('webhooks/' . PathSegment::id($orgId, 'organization id') . '/custom', $params, headers: $headers);
 
         return CustomWebhookResponse::fromArray($response);
     }
@@ -150,12 +151,13 @@ final class WebhookIngestionResource extends BaseResource
 
     /**
      * Validate a GitHub webhook signature.
+     *
+     * False for an empty secret: with one, anybody could sign (an environment
+     * variable that is not set must not switch the check off).
      */
     public function validateGitHubSignature(string $payload, string $signature, string $secret): bool
     {
-        $expected = $this->generateGitHubSignature($payload, $secret);
-
-        return hash_equals($expected, $signature);
+        return $secret !== '' && hash_equals($this->generateGitHubSignature($payload, $secret), $signature);
     }
 
     /**
@@ -173,6 +175,10 @@ final class WebhookIngestionResource extends BaseResource
     /**
      * Validate a Stripe webhook signature.
      *
+     * While a signing secret is being rolled, Stripe sends one `v1` signature per
+     * active secret; one that matches is enough. False for an empty secret.
+     *
+     * @param string $signature The `Stripe-Signature` header
      * @param int $tolerance Tolerance in seconds (default: 300 = 5 minutes)
      */
     public function validateStripeSignature(
@@ -181,32 +187,34 @@ final class WebhookIngestionResource extends BaseResource
         string $secret,
         int $tolerance = 300,
     ): bool {
-        // Parse signature header
-        $parts = [];
+        $timestamp = null;
+        $signatures = [];
         foreach (explode(',', $signature) as $part) {
-            $kv = explode('=', $part, 2);
-            if (count($kv) === 2) {
-                $parts[$kv[0]] = $kv[1];
+            [$name, $value] = explode('=', trim($part), 2) + [1 => ''];
+            if ($name === 't') {
+                $timestamp = $value;
+            } elseif ($name === 'v1') {
+                $signatures[] = $value;
             }
         }
 
-        if (!isset($parts['t'], $parts['v1'])) {
+        if ($secret === '' || $timestamp === null || preg_match('/^\d{1,19}$/', $timestamp) !== 1) {
             return false;
         }
-
-        $timestamp = (int) $parts['t'];
-        $providedSignature = $parts['v1'];
 
         // Check timestamp tolerance
-        if (abs(time() - $timestamp) > $tolerance) {
+        if (abs(time() - (int) $timestamp) > $tolerance) {
             return false;
         }
 
-        // Generate expected signature
-        $signedPayload = "{$timestamp}.{$payload}";
-        $expectedSignature = hash_hmac('sha256', $signedPayload, $secret);
+        $expected = hash_hmac('sha256', "{$timestamp}.{$payload}", $secret);
+        foreach ($signatures as $candidate) {
+            if (hash_equals($expected, $candidate)) {
+                return true;
+            }
+        }
 
-        return hash_equals($expectedSignature, $providedSignature);
+        return false;
     }
 
     // NOTE: Previously this class exposed `ingest()` and queue-based helpers hitting `ingest/*`.

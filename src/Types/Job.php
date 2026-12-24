@@ -29,7 +29,7 @@ final readonly class Job
         public string $id,
         public string $queueName,
         public string $status,
-        /** Any JSON (backend payload is serde_json::Value). */
+        /** Any JSON. A list has no payloads: `[]` there says nothing, use get(). */
         public mixed $payload,
         public int $priority,
         public int $retryCount,
@@ -50,7 +50,7 @@ final readonly class Job
         public mixed $result,
         /** Any JSON, or null when the API omitted tags. */
         public mixed $tags,
-        /** Any JSON, or null when the API omitted metadata. */
+        /** @deprecated A job has no metadata; always null. */
         public mixed $metadata,
         public ?string $idempotencyKey,
         public ?string $createdAt,
@@ -195,12 +195,15 @@ final readonly class CreateJobParams
     /** Any JSON, or null when omitted. */
     public mixed $tags;
 
-    /** Any JSON, or null when omitted. */
+    /** @deprecated Has no effect: a job has no metadata. Put the values into the payload or tags. */
     public mixed $metadata;
 
     public ?string $idempotencyKey;
 
-    /** @var array<string>|null */
+    /**
+     * @deprecated Has no effect: the job runs without waiting. Use `parentJobId` or workflows.
+     * @var array<string>|null
+     */
     public ?array $dependencies;
 
     /** Job timeout in seconds (API `timeoutSeconds`). */
@@ -308,6 +311,7 @@ final readonly class JobList
      */
     public function __construct(
         public array $jobs,
+        /** Number of jobs on this page; the API sends no total. Counts are in `jobs->getStats()`. */
         public int $total,
         public int $page,
         public int $pageSize,
@@ -537,7 +541,8 @@ final readonly class BulkEnqueueResponse
 {
     /**
      * @param array<array{index: int, jobId: string, created: bool}> $succeeded
-     * @param array<array{index: int, error: string}> $failed
+     * @param array<array{index: int, error: string, mayExist?: bool}> $failed `mayExist`: the answer was lost,
+     *                                                                         so this job may have been created
      */
     public function __construct(
         public array $succeeded,

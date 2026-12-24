@@ -57,6 +57,11 @@ final class SpooledClient
      */
     private const TOKEN_EXPIRY_LEEWAY_SECONDS = 60;
 
+    private const MIN_GRPC_TIMEOUT_SECONDS = 5.0;
+
+    /** How long a server on localhost may take to answer a TLS handshake. */
+    private const LOCAL_PROBE_SECONDS = 1.0;
+
     /** Jobs resource */
     public readonly JobsResource $jobs;
 
@@ -104,11 +109,14 @@ final class SpooledClient
 
     private readonly HttpClient $httpClient;
 
-    private readonly ClientOptions $options;
+    /** The options the client was built with, and the tokens set since. */
+    private ClientOptions $options;
 
     private readonly LoggerInterface $logger;
 
     private ?SpooledGrpcClient $grpcClient = null;
+
+    private ?GrpcOptions $grpcOptions = null;
 
     private ?SpooledRealtime $realtimeClient = null;
 
@@ -159,7 +167,7 @@ final class SpooledClient
     }
 
     /**
-     * Get the client options/config.
+     * Get the client options/config, with the tokens set since.
      */
     public function getOptions(): ClientOptions
     {
@@ -190,6 +198,9 @@ final class SpooledClient
     public function setAccessToken(string $token): void
     {
         $this->httpClient->setAccessToken($token);
+        // A worker's lease renewal and realtime() build their own connections
+        // from the options; they went on with the token that had expired.
+        $this->options = $this->options->with(['accessToken' => $token]);
     }
 
     /**
@@ -198,6 +209,7 @@ final class SpooledClient
     public function setRefreshToken(string $token): void
     {
         $this->httpClient->setRefreshToken($token);
+        $this->options = $this->options->with(['refreshToken' => $token]);
     }
 
     /**
@@ -242,29 +254,90 @@ final class SpooledClient
     /**
      * Lazily create a gRPC client (parity with Node/Python `client.grpc`).
      *
-     * Note: gRPC requires an API key.
+     * Without options it uses `ClientOptions`: the API key, which gRPC requires,
+     * `requestTimeout` (at least 5 seconds) as the deadline of each call, and `grpcAddress` (with TLS;
+     * on localhost only when the server there speaks it). The hosted address is the default only when `baseUrl`
+     * is the hosted API too; otherwise the key of your own server would be sent
+     * there. Other options than before replace the current gRPC client.
+     *
+     * @throws RuntimeException without an API key, without a `grpcAddress` for a custom `baseUrl`,
+     *                          or without the grpc and protobuf extensions
      */
     public function grpc(?GrpcOptions $options = null): SpooledGrpcClient
     {
-        if ($this->grpcClient !== null) {
+        if ($this->grpcClient !== null && ($options === null || $options == $this->grpcOptions)) {
             return $this->grpcClient;
         }
 
+        $options ??= $this->defaultGrpcOptions();
+        $client = new SpooledGrpcClient($options, $this->logger);
+        // Fails here, not at the first call, when the extensions are missing.
+        $client->getQueueClient();
+
+        $this->grpcClient?->close();
+        $this->grpcOptions = $options;
+
+        return $this->grpcClient = $client;
+    }
+
+    private function defaultGrpcOptions(): GrpcOptions
+    {
         $apiKey = $this->options->apiKey;
         if ($apiKey === null || $apiKey === '') {
             throw new RuntimeException('gRPC client requires an API key (set ClientOptions::$apiKey)');
         }
 
-        $address = $this->options->grpcAddress ?? 'grpc.spooled.cloud:443';
+        $address = $this->options->grpcAddress;
+        if ($address === null) {
+            $host = static fn (string $url): string => strtolower((string) parse_url($url, PHP_URL_HOST));
+            if ($host($this->options->baseUrl) !== $host(ClientOptions::DEFAULT_BASE_URL)) {
+                throw new RuntimeException(
+                    'Set ClientOptions::$grpcAddress: baseUrl is not the hosted API, and its key must not be sent there',
+                );
+            }
+            $address = 'grpc.spooled.cloud:443';
+        }
 
-        $this->grpcClient = new SpooledGrpcClient(
-            $options ?? new GrpcOptions(address: $address, apiKey: $apiKey),
-            $this->logger,
-        );
-        // Ensure subresources are ready for immediate use like $client->grpc()->queue->enqueue(...)
-        $this->grpcClient->waitForReady();
+        // These calls had no deadline. A short requestTimeout, meant for a web page,
+        // must not cut off a complete or fail that is just slow.
+        $timeout = max(self::MIN_GRPC_TIMEOUT_SECONDS, $this->options->requestTimeout);
+        $options = new GrpcOptions(address: $address, apiKey: $apiKey, timeout: $timeout);
 
-        return $this->grpcClient;
+        return $options->isLocalhost() && !self::localServerUsesTls($address)
+            ? new GrpcOptions(address: $address, apiKey: $apiKey, secure: false, timeout: $timeout)
+            : $options;
+    }
+
+    /**
+     * A local server normally has no TLS, and connecting with it failed. But TLS
+     * was the default, so a program may rely on it with a certificate authority of
+     * its own: ask the server, with a handshake that trusts any certificate.
+     */
+    private static function localServerUsesTls(string $address): bool
+    {
+        if (in_array('ssl', stream_get_transports(), true)) {
+            $context = stream_context_create(['ssl' => ['verify_peer' => false, 'verify_peer_name' => false, 'allow_self_signed' => true]]);
+            $socket = @stream_socket_client("ssl://{$address}", $errno, $error, self::LOCAL_PROBE_SECONDS, STREAM_CLIENT_CONNECT, $context);
+            if ($socket !== false) {
+                fclose($socket);
+
+                return true;
+            }
+            if ($errno === 0) {
+                return false; // Connected, but the other side does not speak TLS.
+            }
+        }
+
+        // It cannot be asked just now. TLS to localhost needs root certificates of
+        // one's own, because no public authority signs that name. The first gRPC
+        // client of a process sets the public ones, so only before that is a set
+        // of certificates the program's.
+        $credentials = 'Grpc\\ChannelCredentials';
+
+        return (string) getenv('GRPC_DEFAULT_SSL_ROOTS_FILE_PATH') !== ''
+            || (!class_exists('Grpc\\BaseStub', false)
+                && method_exists($credentials, 'isDefaultRootsPemSet')
+                && $credentials::isDefaultRootsPemSet());
     }
 
     /**
@@ -303,14 +376,14 @@ final class SpooledClient
      */
     private function callerAccessToken(): ?string
     {
-        $configured = $this->options->accessToken;
-        if ($configured !== null && $configured !== '') {
-            return $configured;
+        // The REST client's token first: it is the current one.
+        foreach ([$this->httpClient->getAccessToken(), $this->options->accessToken] as $token) {
+            if ($token !== null && $token !== '') {
+                return $token;
+            }
         }
 
-        $current = $this->httpClient->getAccessToken();
-
-        return $current !== null && $current !== '' ? $current : null;
+        return null;
     }
 
     /**
@@ -433,5 +506,6 @@ final class SpooledClient
 
         $this->grpcClient?->close();
         $this->grpcClient = null;
+        $this->grpcOptions = null;
     }
 }

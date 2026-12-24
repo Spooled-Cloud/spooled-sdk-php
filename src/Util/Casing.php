@@ -35,6 +35,15 @@ final class Casing
     ];
 
     /**
+     * Whether the value under this key is the caller's own JSON, which is sent
+     * and returned as it is.
+     */
+    public static function isOpaque(string $key): bool
+    {
+        return isset(self::SKIP_CONVERSION_KEYS[$key]);
+    }
+
+    /**
      * Convert a string from camelCase to snake_case.
      */
     public static function toSnakeCase(string $input): string

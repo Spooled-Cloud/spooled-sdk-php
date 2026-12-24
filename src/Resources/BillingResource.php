@@ -37,4 +37,22 @@ final class BillingResource extends BaseResource
 
         return BillingPortalResponse::fromArray($response);
     }
+
+    /**
+     * Create a Stripe checkout session to buy a plan.
+     *
+     * POST /api/v1/billing/checkout
+     *
+     * @param array<string, mixed> $params {plan: 'starter'|'pro'}
+     * @return array{url: string, sessionId: string} The page to redirect the user to, and the session id
+     */
+    public function createCheckout(array $params): array
+    {
+        $response = self::requireOne($this->httpClient->post('billing/checkout', $params), 'url');
+
+        return [
+            'url' => (string) $response['url'],
+            'sessionId' => (string) ($response['sessionId'] ?? ''),
+        ];
+    }
 }

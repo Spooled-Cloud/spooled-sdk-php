@@ -13,12 +13,16 @@ final readonly class Queue
         public string $name,
         public bool $paused,
         public ?string $organizationId,
+        /** @deprecated A queue has no such setting; always null. */
         public ?int $maxConcurrency,
         public ?int $maxRetries,
+        /** @deprecated A queue has no such setting; always null. */
         public ?int $retryDelay,
         public ?int $timeout,
         public ?string $createdAt,
         public ?string $updatedAt,
+        /** `rate_limit` in jobs per second, null for none. The API stores it but does not enforce it yet. */
+        public ?int $rateLimit = null,
     ) {
     }
 
@@ -44,6 +48,7 @@ final readonly class Queue
             timeout: $timeout !== null ? (int) $timeout : null,
             createdAt: isset($data['createdAt']) ? (string) $data['createdAt'] : null,
             updatedAt: isset($data['updatedAt']) ? (string) $data['updatedAt'] : null,
+            rateLimit: isset($data['rateLimit']) ? (int) $data['rateLimit'] : null,
         );
     }
 
@@ -64,6 +69,7 @@ final readonly class Queue
             'timeout' => $this->timeout,
             'createdAt' => $this->createdAt,
             'updatedAt' => $this->updatedAt,
+            'rateLimit' => $this->rateLimit,
         ], fn ($v) => $v !== null);
     }
 }

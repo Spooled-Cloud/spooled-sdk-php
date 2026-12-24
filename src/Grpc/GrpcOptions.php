@@ -9,12 +9,17 @@ namespace Spooled\Grpc;
  */
 final readonly class GrpcOptions
 {
+    /** Seconds a call may take when `$timeout` is null. */
+    public const DEFAULT_TIMEOUT = 30.0;
+
     public ?string $apiKey;
 
     public function __construct(
         public string $address,
         ?string $apiKey = null,
+        /** TLS. Without it the API key travels in clear text: local servers only. */
         public bool $secure = true,
+        /** Deadline of each call in seconds; null for DEFAULT_TIMEOUT, 0 for none. */
         public ?float $timeout = null,
     ) {
         // gRPC metadata (like HTTP headers) rejects '\r' / '\n', so keys read

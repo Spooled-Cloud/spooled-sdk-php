@@ -7,7 +7,7 @@ declare(strict_types=1);
  * Production test runner for scripts/test-local.php.
  *
  * Safe defaults:
- * - Uses Spooled Cloud endpoints
+ * - Talks to no server that you did not name: BASE_URL has no default
  * - Skips stress/load tests unless --full is provided (to avoid noisy prod runs)
  * - Never runs the tests with side effects outside the suite's own `test-`
  *   queues (organization sign-up, email login, billing portal, webhook token
@@ -17,15 +17,15 @@ declare(strict_types=1);
  * cancels jobs, workers, schedules, workflows, webhooks and an API key.
  *
  * Usage:
- *   API_KEY=sp_live_... php scripts/test-production.php
+ *   API_KEY=sp_live_... BASE_URL=https://api.spooled.cloud php scripts/test-production.php
  *
  * Options:
  *   --full     Run stress/load tests too (NOT recommended for prod)
  *   --verbose  Enable verbose output in test-local.php
  *
  * Overrides (optional):
- *   BASE_URL=https://api.spooled.cloud
- *   GRPC_ADDRESS=grpc.spooled.cloud:443
+ *   GRPC_ADDRESS=...   (default grpc.spooled.cloud:443 when BASE_URL is Spooled Cloud,
+ *                      else the gRPC tests are skipped)
  *   SKIP_GRPC=0|1
  *   SKIP_STRESS=0|1
  */
@@ -34,18 +34,18 @@ $isFull = in_array('--full', $argv, true);
 $isVerbose = in_array('--verbose', $argv, true);
 
 $apiKey = getenv('API_KEY');
-if (!$apiKey) {
-    fwrite(STDERR, "❌ API_KEY is required\n");
-    fwrite(STDERR, "   Example: API_KEY=sp_live_... php scripts/test-production.php\n");
+$baseUrl = getenv('BASE_URL');
+if (!$apiKey || !$baseUrl) {
+    fwrite(STDERR, "❌ API_KEY and BASE_URL are required\n");
+    fwrite(STDERR, "   Example: API_KEY=sp_live_... BASE_URL=https://api.spooled.cloud php scripts/test-production.php\n");
     exit(1);
 }
 
-// Production defaults
-$baseUrl = getenv('BASE_URL') ?: 'https://api.spooled.cloud';
-$grpcAddress = getenv('GRPC_ADDRESS') ?: 'grpc.spooled.cloud:443';
+$isCloud = strtolower((string) parse_url($baseUrl, PHP_URL_HOST)) === 'api.spooled.cloud';
+$grpcAddress = getenv('GRPC_ADDRESS') ?: ($isCloud ? 'grpc.spooled.cloud:443' : '');
 
-// Default to running gRPC tests in production (can be overridden)
-$skipGrpc = getenv('SKIP_GRPC') !== false ? getenv('SKIP_GRPC') : '0';
+// Default to running gRPC tests when there is an address (can be overridden)
+$skipGrpc = getenv('SKIP_GRPC') !== false ? getenv('SKIP_GRPC') : ($grpcAddress !== '' ? '0' : '1');
 // Default to skipping stress tests in production (can be overridden or --full)
 $skipStress = $isFull ? '0' : (getenv('SKIP_STRESS') !== false ? getenv('SKIP_STRESS') : '1');
 
@@ -68,7 +68,7 @@ echo "╔═══════════════════════�
 echo "║           SPOOLED PHP SDK - PRODUCTION TESTS               ║\n";
 echo "╠════════════════════════════════════════════════════════════╣\n";
 echo '║  Base URL: ' . str_pad($baseUrl, 46) . " ║\n";
-echo '║  gRPC:     ' . str_pad($grpcAddress, 46) . " ║\n";
+echo '║  gRPC:     ' . str_pad($grpcAddress !== '' ? $grpcAddress : 'skipped', 46) . " ║\n";
 echo '║  Mode:     ' . str_pad($isFull ? 'Full (with stress tests)' : 'Safe (no stress tests)', 46) . " ║\n";
 echo "╚════════════════════════════════════════════════════════════╝\n\n";
 

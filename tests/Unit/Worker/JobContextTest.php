@@ -21,7 +21,7 @@ final class JobContextTest extends TestCase
         int $maxRetries = 3,
         array $metadata = [],
     ): JobContext {
-        $worker = $this->createMock(SpooledWorker::class);
+        $worker = $this->createStub(SpooledWorker::class);
 
         return new JobContext(
             jobId: $jobId,
@@ -156,7 +156,7 @@ final class JobContextTest extends TestCase
     #[Test]
     public function it_checks_shutdown_status(): void
     {
-        $worker = $this->createMock(SpooledWorker::class);
+        $worker = $this->createStub(SpooledWorker::class);
         $worker->method('isShuttingDown')->willReturn(false);
 
         $ctx = new JobContext(

@@ -11,6 +11,7 @@ use PHPUnit\Framework\TestCase;
 use Spooled\Errors\AuthenticationError;
 use Spooled\Errors\AuthorizationError;
 use Spooled\Errors\ConflictError;
+use Spooled\Errors\NetworkError;
 use Spooled\Errors\NotFoundError;
 use Spooled\Errors\PayloadTooLargeError;
 use Spooled\Errors\RateLimitError;
@@ -294,5 +295,94 @@ final class SpooledErrorTest extends TestCase
         );
 
         $this->assertSame(60.0, $error->getRetryAfterSeconds());
+    }
+
+    #[Test]
+    public function an_answer_of_another_shape_keeps_its_status(): void
+    {
+        foreach ([
+            '{"error":{"message":"upstream is down","code":1033}}' => ['upstream is down', '1033', []],
+            '{"error":{"reason":"x"},"code":502}' => ['HTTP error 502', '502', []],
+            '{"message":"no","details":"plain text"}' => ['no', null, ['details' => 'plain text']],
+            '{"message":["a","b"]}' => ['HTTP error 502', null, []],
+        ] as $body => [$message, $code, $details]) {
+            $error = SpooledError::fromResponse(502, $body);
+
+            $this->assertInstanceOf(ServerError::class, $error);
+            $this->assertSame([$message, $code, $details], [$error->getMessage(), $error->errorCode, $error->details]);
+        }
+    }
+
+    #[Test]
+    public function a_server_error_carries_the_wait_the_server_asked_for(): void
+    {
+        $error = SpooledError::fromResponse(503, '{}', ['Retry-After' => '5']);
+        $this->assertInstanceOf(ServerError::class, $error);
+        $this->assertSame(5.0, $error->retryAfter);
+
+        $dated = SpooledError::fromResponse(503, '{}', ['retry-after' => gmdate('D, d M Y H:i:s \G\M\T', time() + 60)]);
+        $this->assertInstanceOf(ServerError::class, $dated);
+        $this->assertEqualsWithDelta(60.0, $dated->retryAfter, 2.0);
+    }
+
+    /** @return array<string, array{int, string, array<string, string>, bool}> */
+    public static function answers(): array
+    {
+        return [
+            'the API' => [404, '{"code":"NOT_FOUND","message":"Resource not found"}', [], false],
+            'the API, with details' => [400, '{"error":"Validation failed","code":"VALIDATION_ERROR","message":"m","details":[]}', [], false],
+            // Servers from before the uniform body, and a WebSocket refusal whose body has not arrived.
+            'the API, as text' => [404, 'Schedule not found', ['x-api-version' => '1'], false],
+            'the API, without a body' => [401, '', ['X-Api-Version' => '1'], false],
+            'a router without the backend' => [404, "404 page not found\n", [], true],
+            'a login page' => [403, '<html>Sign in</html>', ['Content-Type' => 'text/html'], true],
+            'a gateway in JSON' => [404, '{"message":"no Route matched with those values"}', [], true],
+            'a cloud load balancer' => [404, '{"error":{"code":404,"message":"not found"}}', [], true],
+            'a status as the code' => [503, '{"code":503,"message":"unavailable"}', [], true],
+            'nothing' => [502, '', [], true],
+        ];
+    }
+
+    #[Test]
+    #[DataProvider('answers')]
+    public function anAnswerThatTheApiDidNotSendIsRecognised(int $status, string $body, array $headers, bool $foreign): void
+    {
+        $error = SpooledError::fromResponse($status, $body, $headers);
+
+        $this->assertSame($foreign, $error->isForeignAnswer());
+        $this->assertSame($foreign, $error->isTemporary());
+        // The class still follows the status, so code that catches it goes on working.
+        $this->assertSame($status, $error->statusCode);
+    }
+
+    #[Test]
+    public function aForeignAnswerAboutTheRequestItselfIsFinal(): void
+    {
+        foreach ([413, 414, 431] as $status) {
+            $error = SpooledError::fromResponse($status, '<html>too large</html>');
+
+            $this->assertTrue($error->isForeignAnswer());
+            $this->assertFalse($error->isTemporary(true), "HTTP {$status}");
+        }
+    }
+
+    #[Test]
+    public function aRedirectIsAWrongAddressUntilTheApiHasAnsweredThere(): void
+    {
+        $error = SpooledError::redirect(302, '/maintenance', 'https://api.test/api/v1/jobs');
+
+        $this->assertTrue($error->isForeignAnswer());
+        $this->assertFalse($error->isTemporary());
+        $this->assertTrue($error->isTemporary(true));
+    }
+
+    #[Test]
+    public function anErrorMadeByHandIsNotForeign(): void
+    {
+        $this->assertFalse((new NotFoundError('gone'))->isForeignAnswer());
+        $this->assertFalse((new NotFoundError('gone'))->isTemporary());
+        $this->assertFalse((new NetworkError('refused'))->isForeignAnswer());
+        $this->assertTrue((new NetworkError('refused'))->isTemporary());
+        $this->assertTrue(SpooledError::invalidResponse(200, 'x')->isForeignAnswer());
     }
 }

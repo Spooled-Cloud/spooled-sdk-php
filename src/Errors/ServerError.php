@@ -22,6 +22,8 @@ final class ServerError extends SpooledError
         ?string $requestId = null,
         ?string $rawBody = null,
         ?Throwable $previous = null,
+        /** Seconds to wait before the next attempt (`Retry-After`), when the server sent it. */
+        public readonly ?float $retryAfter = null,
     ) {
         parent::__construct($message, $statusCode, $errorCode, $details, $requestId, $rawBody, $previous);
     }

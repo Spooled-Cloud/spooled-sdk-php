@@ -13,7 +13,7 @@ return (new PhpCsFixer\Config())
     ->setRiskyAllowed(true)
     ->setRules([
         '@PSR12' => true,
-        '@PHP82Migration' => true,
+        '@PHP8x2Migration' => true,
         'array_syntax' => ['syntax' => 'short'],
         'binary_operator_spaces' => ['default' => 'single_space'],
         'blank_line_after_namespace' => true,
@@ -31,7 +31,7 @@ return (new PhpCsFixer\Config())
         ],
         'concat_space' => ['spacing' => 'one'],
         'declare_strict_types' => true,
-        'function_typehint_space' => true,
+        'type_declaration_spaces' => true,
         'global_namespace_import' => [
             'import_classes' => true,
             'import_constants' => false,
@@ -44,7 +44,7 @@ return (new PhpCsFixer\Config())
         ],
         'modernize_types_casting' => true,
         'native_function_casing' => true,
-        'new_with_braces' => true,
+        'new_with_parentheses' => true,
         'no_blank_lines_after_class_opening' => true,
         'no_blank_lines_after_phpdoc' => true,
         'no_empty_comment' => true,

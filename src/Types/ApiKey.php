@@ -29,7 +29,10 @@ final readonly class ApiKey
          */
         public ?string $lastUsedAt,
         public ?string $createdAt,
+        /** @deprecated The API does not send it; always null. */
         public ?string $updatedAt,
+        /** The key's own limit in requests per minute; null for none. */
+        public ?int $rateLimit = null,
     ) {
     }
 
@@ -55,6 +58,7 @@ final readonly class ApiKey
                 : (isset($data['last_used']) ? (string) $data['last_used'] : null)),
             createdAt: isset($data['createdAt']) ? (string) $data['createdAt'] : null,
             updatedAt: isset($data['updatedAt']) ? (string) $data['updatedAt'] : null,
+            rateLimit: isset($data['rateLimit']) ? (int) $data['rateLimit'] : null,
         );
     }
 
@@ -88,7 +92,10 @@ final readonly class ApiKeyList
      */
     public function __construct(
         public array $apiKeys,
+        /** Number of keys on this page; the API sends no total. */
         public int $total,
+        /** Whether another page follows (the API's `X-Has-More` header). */
+        public bool $hasMore = false,
     ) {
     }
 
@@ -96,8 +103,10 @@ final readonly class ApiKeyList
      * Create from API response.
      *
      * @param array<string, mixed> $data
+     * @param int|null $requestedLimit The `limit` the request sent, if any
+     * @param bool|null $hasMoreHeader The `X-Has-More` header, when the response carried it
      */
-    public static function fromArray(array $data): self
+    public static function fromArray(array $data, ?int $requestedLimit = null, ?bool $hasMoreHeader = null): self
     {
         // Handle both wrapped and raw array responses.
         // Wrapped: { "apiKeys": [...], "total": 10 }
@@ -113,6 +122,8 @@ final readonly class ApiKeyList
         return new self(
             apiKeys: $apiKeys,
             total: (int) ($data['total'] ?? count($apiKeys)),
+            // An older server sends no header: a full page may not be the last.
+            hasMore: $hasMoreHeader ?? count($apiKeys) >= max(1, min(100, $requestedLimit ?? 100)),
         );
     }
 }

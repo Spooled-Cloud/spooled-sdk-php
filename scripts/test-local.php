@@ -194,6 +194,26 @@ function assertTrue(bool $condition, string $message): void
     }
 }
 
+/**
+ * Run something that has to fail. A check around it that caught every Throwable
+ * also passed when the server accepted the call.
+ */
+function expectFailure(callable $call, string $inMessage, ?int $code = null): void
+{
+    try {
+        $call();
+    } catch (\Throwable $e) {
+        assertTrue(stripos($e->getMessage(), $inMessage) !== false, "expected an error about '{$inMessage}', got: {$e->getMessage()}");
+        if ($code !== null) {
+            assertEqual($e->getCode(), $code, 'error code');
+        }
+
+        return;
+    }
+
+    throw new \RuntimeException("Should have failed with an error about '{$inMessage}'");
+}
+
 function assertEqual(mixed $actual, mixed $expected, string $message): void
 {
     if ($actual !== $expected) {
@@ -296,7 +316,7 @@ function testHealthEndpoints(SpooledClient $client, TestHarness $harness): void
 
     $harness->runTest('GET /health - Full health check', function () use ($client, $harness): void {
         $response = $client->health->check();
-        assertDefined($response->status ?? null, 'status should be defined');
+        assertDefined($response->status, 'status should be defined');
         assertEqual($response->isHealthy(), true, 'should be healthy');
         $harness->log('Health check passed');
     });
@@ -319,7 +339,7 @@ function testDashboard(SpooledClient $client, TestHarness $harness): void
 
     $harness->runTest('GET /api/v1/dashboard', function () use ($client, $harness): void {
         $dashboard = $client->dashboard->getStats();
-        assertDefined($dashboard->totalJobs ?? null, 'jobs stats should exist');
+        assertDefined($dashboard->totalJobs, 'jobs stats should exist');
         $harness->log('Dashboard loaded');
     });
 }
@@ -355,9 +375,9 @@ function testJobsBasicCRUD(SpooledClient $client, TestHarness $harness, string $
         assertDefined($job->payload, 'payload');
     });
 
-    $harness->runTest('GET /api/v1/jobs - List jobs', function () use ($client, $queueName, &$jobId): void {
+    $harness->runTest('GET /api/v1/jobs - List jobs', function () use ($client, $queueName): void {
         $result = $client->jobs->list(['queue' => $queueName, 'limit' => 10]);
-        assertTrue(is_array($result->jobs), 'should return array');
+        assertDefined($result->jobs, 'should return array');
         assertTrue(count($result->jobs) > 0, 'should have jobs');
     });
 
@@ -391,7 +411,7 @@ function testJobsBulkOperations(SpooledClient $client, TestHarness $harness, str
     $queueName = "{$testPrefix}-jobs-bulk";
     $jobIds = [];
 
-    $harness->runTest('POST /api/v1/jobs/bulk - Bulk create', function () use ($client, $queueName, &$jobIds, $harness): void {
+    $harness->runTest('POST /api/v1/jobs/bulk - Bulk create', function () use ($client, $queueName, $harness): void {
         $result = $client->jobs->bulkEnqueue([
             'queueName' => $queueName,
             'jobs' => [
@@ -415,8 +435,8 @@ function testJobsBulkOperations(SpooledClient $client, TestHarness $harness, str
 
     $harness->runTest('GET /api/v1/jobs/stats - Job statistics', function () use ($client, $harness): void {
         $stats = $client->jobs->getStats();
-        assertDefined($stats->pending ?? null, 'pending should be defined');
-        assertDefined($stats->total ?? null, 'total should be defined');
+        assertDefined($stats->pending, 'pending should be defined');
+        assertDefined($stats->total, 'total should be defined');
         $harness->log("Stats: pending={$stats->pending}, total={$stats->total}");
     });
 }
@@ -491,7 +511,7 @@ function testJobLifecycle(SpooledClient $client, TestHarness $harness, string $t
         assertDefined($leaseId, 'claimed job lease id');
     });
 
-    $harness->runTest('Job status is processing after claim', function () use ($client, &$jobId, &$workerId): void {
+    $harness->runTest('Job status is processing after claim', function () use ($client, &$jobId): void {
         $job = $client->jobs->get($jobId);
         assertEqual($job->status, 'processing', 'status');
     });
@@ -662,7 +682,7 @@ function testWave8Surface(SpooledClient $client, TestHarness $harness, string $t
         }
     });
 
-    $harness->runTest('GET /api/v1/jobs/{id}/history', function () use ($client, &$jobA, &$workerId): void {
+    $harness->runTest('GET /api/v1/jobs/{id}/history', function () use ($client, &$jobA): void {
         $asc = $client->jobs->history($jobA);
         assertTrue(count($asc->events) >= 2, 'at least created and completed events');
         assertEqual($asc->hasMore, false, 'one page');
@@ -748,8 +768,8 @@ function testDLQ(SpooledClient $client, TestHarness $harness, string $testPrefix
 
     $harness->runTest('GET /api/v1/jobs/dlq - List DLQ', function () use ($client, $harness): void {
         $jobs = $client->jobs->dlq->list(['limit' => 10]);
-        assertTrue(is_array($jobs->jobs ?? $jobs), 'jobs should be array');
-        $harness->log('DLQ has ' . count($jobs->jobs ?? $jobs) . ' jobs');
+        assertDefined($jobs->jobs, 'jobs should be array');
+        $harness->log('DLQ has ' . count($jobs->jobs) . ' jobs');
     });
 }
 
@@ -769,8 +789,8 @@ function testQueues(SpooledClient $client, TestHarness $harness, string $testPre
 
     $harness->runTest('GET /api/v1/queues - List queues', function () use ($client, $harness): void {
         $queues = $client->queues->list();
-        assertTrue(is_array($queues->queues ?? $queues), 'queues should be array');
-        $harness->log('Found ' . count($queues->queues ?? $queues) . ' queues');
+        assertDefined($queues->queues, 'queues should be array');
+        $harness->log('Found ' . count($queues->queues) . ' queues');
     });
 
     $harness->runTest('POST /api/v1/queues/{name}/pause - Pause queue', function () use ($client, $queueName): void {
@@ -803,9 +823,9 @@ function testWorkers(SpooledClient $client, TestHarness $harness, string $testPr
         $harness->log("Registered worker: {$workerId}");
     });
 
-    $harness->runTest('GET /api/v1/workers - List workers', function () use ($client, &$workerId): void {
+    $harness->runTest('GET /api/v1/workers - List workers', function () use ($client): void {
         $workers = $client->workers->list();
-        assertTrue(is_array($workers->workers ?? $workers), 'workers should be array');
+        assertDefined($workers->workers, 'workers should be array');
     });
 
     $harness->runTest('GET /api/v1/workers/{id} - Get worker', function () use ($client, &$workerId): void {
@@ -855,14 +875,14 @@ function testWebhooks(SpooledClient $client, TestHarness $harness, string $testP
         }
     });
 
-    $harness->runTest('GET /api/v1/outgoing-webhooks - List webhooks', function () use ($client, &$webhookId, &$ssrfBlocked): void {
+    $harness->runTest('GET /api/v1/outgoing-webhooks - List webhooks', function () use ($client): void {
         $webhooks = $client->webhooks->list();
-        assertTrue(is_array($webhooks->webhooks ?? $webhooks), 'webhooks should be array');
+        assertDefined($webhooks->webhooks, 'webhooks should be array');
     });
 
     $skipReason = $ssrfBlocked ? 'SSRF protection blocked webhook creation' : null;
 
-    $harness->runTest('GET /api/v1/outgoing-webhooks/{id} - Get webhook', function () use ($client, &$webhookId, $webhookUrl, $harness): void {
+    $harness->runTest('GET /api/v1/outgoing-webhooks/{id} - Get webhook', function () use ($client, &$webhookId, $harness): void {
         if (empty($webhookId)) {
             $harness->log('No webhook to get (SSRF blocked)');
 
@@ -882,7 +902,7 @@ function testWebhooks(SpooledClient $client, TestHarness $harness, string $testP
             'events' => ['job.created', 'job.completed', 'job.failed', 'job.started'],
         ]);
         $webhook = $client->webhooks->get($webhookId);
-        assertTrue(in_array('job.started', $webhook->events ?? []), 'should have job.started event');
+        assertTrue(in_array('job.started', $webhook->events), 'should have job.started event');
     }, $ssrfBlocked, $skipReason);
 
     $harness->runTest('POST /api/v1/outgoing-webhooks/{id}/test - Test webhook', function () use ($client, &$webhookId, $harness): void {
@@ -902,8 +922,8 @@ function testWebhooks(SpooledClient $client, TestHarness $harness, string $testP
             return;
         }
         $deliveries = $client->webhooks->getDeliveries($webhookId);
-        assertTrue(is_array($deliveries->deliveries ?? $deliveries), 'deliveries should be array');
-        $harness->log('Webhook has ' . count($deliveries->deliveries ?? $deliveries) . ' deliveries');
+        assertDefined($deliveries->deliveries, 'deliveries should be array');
+        $harness->log('Webhook has ' . count($deliveries->deliveries) . ' deliveries');
     }, $ssrfBlocked, $skipReason);
 
     $harness->runTest('DELETE /api/v1/outgoing-webhooks/{id} - Delete webhook', function () use ($client, &$webhookId, $harness): void {
@@ -939,9 +959,9 @@ function testSchedules(SpooledClient $client, TestHarness $harness, string $test
         $harness->log("Created schedule: {$scheduleId}");
     });
 
-    $harness->runTest('GET /api/v1/schedules - List schedules', function () use ($client, &$scheduleId): void {
+    $harness->runTest('GET /api/v1/schedules - List schedules', function () use ($client): void {
         $schedules = $client->schedules->list();
-        assertTrue(is_array($schedules->schedules ?? $schedules), 'schedules should be array');
+        assertDefined($schedules->schedules, 'schedules should be array');
     });
 
     $harness->runTest('GET /api/v1/schedules/{id} - Get schedule', function () use ($client, &$scheduleId): void {
@@ -993,7 +1013,7 @@ function testSchedules(SpooledClient $client, TestHarness $harness, string $test
             throw new \RuntimeException('Schedule not created');
         }
         $runs = $client->schedules->history($scheduleId);
-        assertTrue(is_array($runs), 'runs should be array');
+        assertDefined($runs, 'runs should be array');
         $harness->log('Schedule has ' . count($runs) . ' runs');
     });
 
@@ -1033,7 +1053,7 @@ function testWorkflows(SpooledClient $client, TestHarness $harness, string $test
 
     $harness->runTest('GET /api/v1/workflows - List workflows', function () use ($client): void {
         $workflows = $client->workflows->list();
-        assertTrue(is_array($workflows->workflows ?? $workflows), 'workflows should be array');
+        assertDefined($workflows->workflows, 'workflows should be array');
     });
 
     $harness->runTest('GET /api/v1/workflows/{id} - Get workflow', function () use ($client, &$workflowId): void {
@@ -1083,8 +1103,8 @@ function testApiKeys(SpooledClient $client, TestHarness $harness, string $testPr
 
     $harness->runTest('GET /api/v1/api-keys - List API keys', function () use ($client, $harness): void {
         $keys = $client->apiKeys->list();
-        assertTrue(is_array($keys->apiKeys ?? $keys), 'keys should be array');
-        $harness->log('Found ' . count($keys->apiKeys ?? $keys) . ' API keys');
+        assertDefined($keys->apiKeys, 'keys should be array');
+        $harness->log('Found ' . count($keys->apiKeys) . ' API keys');
     });
 
     $harness->runTest('POST /api/v1/api-keys - Create API key', function () use ($client, $testPrefix, &$newKeyId, &$newKey): void {
@@ -1099,7 +1119,7 @@ function testApiKeys(SpooledClient $client, TestHarness $harness, string $testPr
         assertTrue(preg_match('/^(sp_(live|test)_|sk_)/', $result->key) === 1, 'key should start with sp_live_ or sp_test_');
     });
 
-    $harness->runTest('GET /api/v1/api-keys/{id} - Get API key', function () use ($client, &$newKeyId, $testPrefix): void {
+    $harness->runTest('GET /api/v1/api-keys/{id} - Get API key', function () use ($client, &$newKeyId): void {
         $key = $client->apiKeys->get($newKeyId);
         assertEqual($key->id, $newKeyId, 'key id');
     });
@@ -1118,7 +1138,7 @@ function testApiKeys(SpooledClient $client, TestHarness $harness, string $testPr
             baseUrl: $baseUrl,
         ));
         $dashboard = $testClient->dashboard->getStats();
-        assertDefined($dashboard->totalJobs ?? null, 'should authenticate with new key');
+        assertDefined($dashboard->totalJobs, 'should authenticate with new key');
     });
 
     $harness->runTest('DELETE /api/v1/api-keys/{id} - Revoke API key', function () use ($client, &$newKeyId): void {
@@ -1133,8 +1153,8 @@ function testOrganization(SpooledClient $client, TestHarness $harness): void
 
     $harness->runTest('GET /api/v1/organizations/usage - Get usage & limits', function () use ($client, $harness): void {
         $usage = $client->organizations->getUsage();
-        assertDefined($usage->plan ?? null, 'plan');
-        $harness->log('Plan: ' . ($usage->plan ?? 'N/A'));
+        assertDefined($usage->plan, 'plan');
+        $harness->log('Plan: ' . ($usage->plan));
     });
 }
 
@@ -1231,7 +1251,7 @@ function testAuth(SpooledClient $client, TestHarness $harness, string $apiKey, s
         $harness->log('Token expires in ' . ($result->expiresIn ?? 'N/A') . 's');
     });
 
-    $harness->runTest('POST /api/v1/auth/validate - Validate token', function () use ($client, &$accessToken, $baseUrl): void {
+    $harness->runTest('POST /api/v1/auth/validate - Validate token', function () use (&$accessToken, $baseUrl): void {
         // Create a client with JWT token
         $jwtClient = new SpooledClient(new ClientOptions(
             accessToken: $accessToken,
@@ -1247,7 +1267,7 @@ function testAuth(SpooledClient $client, TestHarness $harness, string $apiKey, s
             baseUrl: $baseUrl,
         ));
         $me = $jwtClient->auth->me();
-        assertDefined($me->organizationId ?? $me->id ?? null, 'organization id');
+        assertDefined($me->organizationId, 'organization id');
     });
 
     $harness->runTest('POST /api/v1/auth/refresh - Refresh token', function () use ($client, &$refreshToken, &$accessToken): void {
@@ -1381,7 +1401,7 @@ function testOrgManagement(SpooledClient $client, TestHarness $harness, string $
     $harness->runTest('GET /api/v1/organizations - List organizations', function () use ($client, $harness): void {
         try {
             $orgs = $client->organizations->list();
-            $harness->log('Found ' . count($orgs->organizations ?? $orgs ?? []) . ' organizations');
+            $harness->log('Found ' . count($orgs->organizations) . ' organizations');
         } catch (SpooledError $e) {
             if ($e->statusCode === 403) {
                 $harness->log('List organizations requires admin access');
@@ -1429,7 +1449,7 @@ function testEdgeCases(SpooledClient $client, TestHarness $harness, string $test
         $client->jobs->cancel($job->id);
     });
 
-    $harness->runTest('Concurrent job claims (race condition)', function () use ($client, $testPrefix, $harness): void {
+    $harness->runTest('Concurrent job claims (race condition)', function () use ($client, $testPrefix): void {
         $queueName = "{$testPrefix}-race";
 
         $client->jobs->create(['queue' => $queueName, 'payload' => ['race' => true]]);
@@ -1624,7 +1644,7 @@ function testConcurrentOperations(SpooledClient $client, TestHarness $harness, s
         }
     });
 
-    $harness->runTest('Concurrent job claim race', function () use ($client, $queueName, $harness): void {
+    $harness->runTest('Concurrent job claim race', function () use ($client, $queueName): void {
         $client->jobs->create([
             'queue' => $queueName,
             'payload' => ['race' => 'single-job'],
@@ -1649,13 +1669,7 @@ function testConcurrentOperations(SpooledClient $client, TestHarness $harness, s
 
         $totalClaimed = array_sum(array_map(fn ($c) => count($c->jobs), $claims));
 
-        if ($totalClaimed === 1) {
-            $harness->log('Race condition handled correctly - only one worker claimed');
-        } else {
-            $harness->log("Warning: {$totalClaimed} workers claimed the same job");
-        }
-
-        assertTrue($totalClaimed >= 1, 'at least one worker should claim the job');
+        assertEqual($totalClaimed, 1, 'number of workers that claimed the job');
 
         foreach ($workers as $w) {
             try {
@@ -1684,12 +1698,7 @@ function testConcurrentOperations(SpooledClient $client, TestHarness $harness, s
             'limit' => 1,
         ]);
 
-        if (count($claimed->jobs) === 0) {
-            $harness->log('No job claimed - skipping concurrent complete test');
-            $client->workers->deregister($worker->id);
-
-            return;
-        }
+        assertEqual(count($claimed->jobs), 1, 'claimed jobs');
 
         // Try to complete the same job multiple times
         $successes = 0;
@@ -1703,13 +1712,18 @@ function testConcurrentOperations(SpooledClient $client, TestHarness $harness, s
                     'result' => ['attempt' => $i],
                 ]);
                 $successes++;
-            } catch (\Throwable $e) {
+            } catch (\Spooled\Errors\ConflictError $e) {
                 $failures++;
             }
         }
 
         $harness->log("Complete attempts: {$successes} succeeded, {$failures} failed");
-        assertTrue($successes >= 1 && $failures >= 0, 'at least one complete should succeed');
+        // Servers before 0.1.133 refuse a repeat; later ones answer it like the
+        // first, because the first answer may have been lost.
+        assertTrue(
+            $successes === 1 || $successes === 5,
+            "one complete counts, repeats are refused or answered alike: {$successes} succeeded",
+        );
 
         $client->workers->deregister($worker->id);
     });
@@ -1934,7 +1948,7 @@ function testBilling(SpooledClient $client, TestHarness $harness): void
     $harness->runTest('POST /api/v1/billing/portal - Create portal session', function () use ($client, $harness): void {
         try {
             $result = $client->billing->createPortal(['returnUrl' => 'http://localhost:3000']);
-            $harness->log('Portal URL: ' . substr($result->url ?? 'N/A', 0, 50) . '...');
+            $harness->log('Portal URL: ' . substr($result->url, 0, 50) . '...');
         } catch (SpooledError $e) {
             if (in_array($e->statusCode, [400, 404, 501], true)) {
                 $harness->log('Billing portal not available (expected in local dev)');
@@ -2088,8 +2102,7 @@ function testWorkerIntegration(SpooledClient $client, TestHarness $harness, stri
 
     $harness->runTest('Create and start SpooledWorker', function () use ($client, $queueName, &$worker, &$workerStarted, &$jobsProcessed, &$jobsCompleted, &$jobsFailed, $harness): void {
         $worker = new \Spooled\Worker\SpooledWorker($client, [
-            'queues' => [$queueName],
-            'concurrency' => 2,
+            'queueName' => $queueName,
             'pollInterval' => 200,
         ]);
 
@@ -2106,7 +2119,7 @@ function testWorkerIntegration(SpooledClient $client, TestHarness $harness, stri
             $jobsFailed++;
         });
         $worker->on('error', function (array $data) use ($harness): void {
-            $harness->log("Worker error: {$data['error']}");
+            $harness->log("Worker error: {$data['error']->getMessage()}");
         });
 
         $worker->process(function (\Spooled\Worker\JobContext $ctx) use (&$jobsProcessed): mixed {
@@ -2120,13 +2133,11 @@ function testWorkerIntegration(SpooledClient $client, TestHarness $harness, stri
             return ['processed' => true, 'jobId' => $ctx->jobId];
         });
 
-        // Start worker in non-blocking mode (limited iterations for testing)
-        // In PHP we can't easily background, so we'll test synchronously
-        $harness->log('Worker created and handler registered');
-        assertTrue(true, 'worker should be created');
+        assertEqual($worker->getState(), 'idle', 'worker state');
     });
 
-    $harness->runTest('Process multiple jobs through worker', function () use ($client, $queueName, &$worker, &$jobsCompleted, $harness): void {
+    $noFork = !function_exists('pcntl_fork') || !function_exists('posix_kill');
+    $harness->runTest('Process multiple jobs through worker', function () use ($client, $queueName, &$worker, &$jobsCompleted): void {
         if (!$worker) {
             throw new \RuntimeException('Worker not initialized');
         }
@@ -2141,49 +2152,28 @@ function testWorkerIntegration(SpooledClient $client, TestHarness $harness, stri
             $jobIds[] = $job->id;
         }
 
-        // Register a worker and process jobs manually
-        $reg = $client->workers->register([
-            'queueName' => $queueName,
-            'hostname' => 'test-worker-integration',
-            'maxConcurrency' => 5,
-        ]);
-
-        $processed = 0;
-        for ($i = 0; $i < 10 && $processed < $numJobs; $i++) {
-            $claimed = $client->jobs->claim([
-                'queue' => $queueName,
-                'workerId' => $reg->id,
-                'limit' => 3,
-            ]);
-
-            foreach ($claimed->jobs as $claimedJob) {
-                try {
-                    $client->jobs->complete($claimedJob->id, [
-                        'workerId' => $reg->id,
-                        'leaseId' => $claimedJob->leaseId,
-                        'result' => ['processed' => true],
-                    ]);
-                    $processed++;
-                    $jobsCompleted++;
-                } catch (\Throwable $e) {
-                    $harness->log("Complete failed: {$e->getMessage()}");
-                }
+        // start() blocks: stop once the jobs are done, and give up after 30 s.
+        $worker->on('job:completed', function () use (&$worker, &$jobsCompleted, $numJobs): void {
+            if ($jobsCompleted >= $numJobs) {
+                $worker->stop();
             }
-            sleep_ms(100);
-        }
+        });
+        pcntl_async_signals(true);
+        pcntl_signal(SIGALRM, fn () => $worker->stop());
+        pcntl_alarm(30);
+        $worker->start();
+        pcntl_alarm(0);
 
-        assertTrue($processed >= $numJobs, "should process at least {$numJobs} jobs, got {$processed}");
+        assertEqual($worker->getCompletedJobs(), $numJobs, 'jobs completed by the worker');
 
         // Verify all jobs are completed
         foreach ($jobIds as $id) {
             $job = $client->jobs->get($id);
             assertEqual($job->status, 'completed', "job {$id} status");
         }
+    }, $noFork, 'the worker needs the pcntl and posix extensions');
 
-        $client->workers->deregister($reg->id);
-    });
-
-    $harness->runTest('Worker handles job failures gracefully', function () use ($client, $queueName, &$jobsFailed, $harness): void {
+    $harness->runTest('Worker handles job failures gracefully', function () use ($client, $queueName, &$jobsFailed): void {
         $job = $client->jobs->create([
             'queue' => $queueName,
             'payload' => ['shouldFail' => true],
@@ -2343,7 +2333,7 @@ function testWorkflowExecution(SpooledClient $client, TestHarness $harness, stri
 
         try {
             $deps = $client->workflows->jobs->getDependencies($jobMap['D']);
-            $harness->log('Job D has ' . count($deps->dependencies ?? []) . ' dependencies');
+            $harness->log('Job D has ' . count($deps->dependencies) . ' dependencies');
         } catch (NotFoundError $e) {
             $harness->log('Dependencies endpoint not available');
         } catch (SpooledError $e) {
@@ -2516,13 +2506,9 @@ function testWorkflowJobs(SpooledClient $client, TestHarness $harness, string $t
         }
     });
 
-    $harness->runTest('Cleanup - Cancel workflow', function () use ($client, &$workflowId, $harness): void {
-        try {
-            $client->workflows->cancel($workflowId);
-            $harness->log('Workflow cancelled');
-        } catch (\Throwable $e) {
-            $harness->log('Workflow cancel failed (may already be completed)');
-        }
+    $harness->runTest('Cleanup - Cancel workflow', function () use ($client, &$workflowId): void {
+        $workflow = $client->workflows->cancel($workflowId);
+        assertEqual($workflow->status, 'cancelled', 'workflow status');
     });
 }
 
@@ -2762,7 +2748,7 @@ function testOrganizationWebhookToken(SpooledClient $client, TestHarness $harnes
     $harness->runTest('GET /api/v1/organizations/webhook-token - Get webhook token', function () use ($client, &$initialToken, $harness): void {
         try {
             $result = $client->organizations->getWebhookToken();
-            $initialToken = $result->token ?? null;
+            $initialToken = $result->token;
             $harness->log('Got webhook token' . ($initialToken ? '' : ' (null/undefined)'));
         } catch (SpooledError $e) {
             if ($e->statusCode === 404) {
@@ -3232,7 +3218,7 @@ function testGrpc(SpooledClient $client, TestHarness $harness, string $testPrefi
             $grpcClient->workers->deregister(['workerId' => $wId]);
         });
 
-        $harness->runTest('gRPC: RenewLease - wrong worker ID fails', function () use ($grpcClient, $queueName, $harness): void {
+        $harness->runTest('gRPC: RenewLease - wrong worker ID fails', function () use ($grpcClient, $queueName): void {
             $renewQueue = "{$queueName}-renew-fail";
 
             $reg1 = $grpcClient->workers->register([
@@ -3259,28 +3245,19 @@ function testGrpc(SpooledClient $client, TestHarness $harness, string $testPrefi
             ]);
 
             // Try to renew with wrong worker
-            try {
-                $renewResult = $grpcClient->queue->renewLease([
-                    'jobId' => $enq['jobId'],
-                    'workerId' => $wId2, // Wrong worker!
-                    'extensionSecs' => 60,
-                ]);
-                assertEqual($renewResult['success'] ?? false, false, 'renew should fail with wrong worker');
-            } catch (\Throwable $e) {
-                $harness->log('Renew correctly failed with wrong worker ID');
-            }
+            expectFailure(fn () => $grpcClient->queue->renewLease([
+                'jobId' => $enq['jobId'],
+                'workerId' => $wId2, // Wrong worker!
+                'leaseId' => 'not-the-lease',
+                'extensionSecs' => 60,
+            ]), 'gRPC error');
 
             $grpcClient->workers->deregister(['workerId' => $wId1]);
             $grpcClient->workers->deregister(['workerId' => $wId2]);
         });
 
     } finally {
-        if ($grpcClient) {
-            try {
-                $grpcClient->close();
-            } catch (\Throwable $e) {
-            }
-        }
+        $grpcClient->close();
     }
 }
 
@@ -3327,7 +3304,7 @@ function testGrpcAdvanced(SpooledClient $client, TestHarness $harness, string $t
     }
 
     try {
-        $harness->runTest('gRPC: GetJob - existing job', function () use ($grpcClient, $client, $queueName, $harness): void {
+        $harness->runTest('gRPC: GetJob - existing job', function () use ($grpcClient, $client, $queueName): void {
             // Create a job via REST first
             $job = $client->jobs->create([
                 'queue' => $queueName,
@@ -3335,14 +3312,9 @@ function testGrpcAdvanced(SpooledClient $client, TestHarness $harness, string $t
             ]);
 
             // Get via gRPC
-            try {
-                $result = $grpcClient->queue->getJob($job->id);
-                assertDefined($result['job'], 'job should exist');
-                assertEqual($result['job']['id'] ?? '', $job->id, 'job id');
-                $harness->log('Got job via gRPC');
-            } catch (\Throwable $e) {
-                $harness->log("GetJob not implemented: {$e->getMessage()}");
-            }
+            $result = $grpcClient->queue->getJob($job->id);
+            assertDefined($result['job'], 'job should exist');
+            assertEqual($result['job']['id'] ?? '', $job->id, 'job id');
 
             $client->jobs->cancel($job->id);
         });
@@ -3414,7 +3386,7 @@ function testGrpcAdvanced(SpooledClient $client, TestHarness $harness, string $t
             $grpcClient->workers->deregister(['workerId' => $reg['workerId']]);
         });
 
-        $harness->runTest('gRPC: RenewLease - extend lease', function () use ($grpcClient, $queueName, $harness): void {
+        $harness->runTest('gRPC: RenewLease - extend lease', function () use ($grpcClient, $queueName): void {
             $reg = $grpcClient->workers->register([
                 'queueName' => $queueName,
                 'hostname' => 'renew-worker',
@@ -3433,17 +3405,13 @@ function testGrpcAdvanced(SpooledClient $client, TestHarness $harness, string $t
             ]);
 
             if (!empty($deq['jobs'])) {
-                try {
-                    $grpcClient->queue->renewLease([
-                        'jobId' => $deq['jobs'][0]['id'],
-                        'leaseId' => $deq['jobs'][0]['leaseId'] ?? null,
-                        'workerId' => $reg['workerId'],
-                        'leaseDurationSecs' => 120,
-                    ]);
-                    $harness->log('Lease renewed via gRPC');
-                } catch (\Throwable $e) {
-                    $harness->log("RenewLease: {$e->getMessage()}");
-                }
+                $renewed = $grpcClient->queue->renewLease([
+                    'jobId' => $deq['jobs'][0]['id'],
+                    'leaseId' => $deq['jobs'][0]['leaseId'] ?? null,
+                    'workerId' => $reg['workerId'],
+                    'extensionSecs' => 120,
+                ]);
+                assertEqual($renewed['success'], true, 'renewed');
 
                 // Complete the job to free up slot
                 $grpcClient->queue->complete([
@@ -3515,15 +3483,11 @@ function testGrpcAdvanced(SpooledClient $client, TestHarness $harness, string $t
             $grpcClient->workers->deregister(['workerId' => $result['workerId']]);
         });
 
-        $harness->runTest('gRPC: GetQueueStats - empty queue', function () use ($grpcClient, $testPrefix, $harness): void {
+        $harness->runTest('gRPC: GetQueueStats - empty queue', function () use ($grpcClient, $testPrefix): void {
             $emptyQueue = "{$testPrefix}-empty-" . time();
 
-            try {
-                $result = $grpcClient->queue->getStats(['queueName' => $emptyQueue]);
-                $harness->log('Stats for empty queue retrieved');
-            } catch (\Throwable $e) {
-                $harness->log("Stats error (expected): {$e->getMessage()}");
-            }
+            $result = $grpcClient->queue->getStats(['queueName' => $emptyQueue]);
+            assertEqual((int) $result['pending'], 0, 'pending jobs');
         });
 
         $harness->runTest('gRPC: Jobs dequeued by priority', function () use ($grpcClient, $queueName, $harness): void {
@@ -3585,12 +3549,7 @@ function testGrpcAdvanced(SpooledClient $client, TestHarness $harness, string $t
         });
 
     } finally {
-        if ($grpcClient) {
-            try {
-                $grpcClient->close();
-            } catch (\Throwable $e) {
-            }
-        }
+        $grpcClient->close();
     }
 }
 
@@ -3635,17 +3594,11 @@ function testGrpcErrors(TestHarness $harness, string $testPrefix, string $grpcAd
     }
 
     try {
-        $harness->runTest('gRPC Error: Invalid queue name (empty)', function () use ($grpcClient, $harness): void {
-            try {
-                $grpcClient->queue->enqueue([
-                    'queueName' => '',
-                    'payload' => ['test' => true],
-                ]);
-
-                throw new \RuntimeException('Should have thrown');
-            } catch (\Throwable $e) {
-                $harness->log('Correctly rejected empty queue name');
-            }
+        $harness->runTest('gRPC Error: Invalid queue name (empty)', function () use ($grpcClient): void {
+            expectFailure(fn () => $grpcClient->queue->enqueue([
+                'queueName' => '',
+                'payload' => ['test' => true],
+            ]), 'queue name', \Grpc\STATUS_INVALID_ARGUMENT);
         });
 
         $harness->runTest('gRPC Error: Invalid queue name (special chars)', function () use ($grpcClient, $harness): void {
@@ -3666,65 +3619,41 @@ function testGrpcErrors(TestHarness $harness, string $testPrefix, string $grpcAd
             }
         });
 
-        $harness->runTest('gRPC Error: Dequeue without worker ID', function () use ($grpcClient, $queueName, $harness): void {
-            try {
-                $grpcClient->queue->dequeue([
-                    'queueName' => $queueName,
-                    'workerId' => '',
-                    'batchSize' => 1,
-                ]);
-
-                throw new \RuntimeException('Should have thrown');
-            } catch (\Throwable $e) {
-                $harness->log('Correctly rejected empty worker ID');
-            }
+        $harness->runTest('gRPC Error: Dequeue without worker ID', function () use ($grpcClient, $queueName): void {
+            expectFailure(fn () => $grpcClient->queue->dequeue([
+                'queueName' => $queueName,
+                'workerId' => '',
+                'batchSize' => 1,
+            ]), 'worker', \Grpc\STATUS_INVALID_ARGUMENT);
         });
 
-        $harness->runTest('gRPC Error: Complete non-existent job', function () use ($grpcClient, $harness): void {
-            try {
-                $grpcClient->queue->complete([
-                    'jobId' => 'non-existent-job',
-                    'workerId' => 'some-worker',
-                    'result' => [],
-                ]);
-
-                throw new \RuntimeException('Should have thrown');
-            } catch (\Throwable $e) {
-                $harness->log('Correctly threw for non-existent job');
-            }
+        $harness->runTest('gRPC Error: Complete non-existent job', function () use ($grpcClient): void {
+            expectFailure(fn () => $grpcClient->queue->complete([
+                'jobId' => 'non-existent-job',
+                'workerId' => 'some-worker',
+                'leaseId' => 'some-lease',
+                'result' => [],
+            ]), 'not found', \Grpc\STATUS_NOT_FOUND);
         });
 
-        $harness->runTest('gRPC Error: Invalid API key', function () use ($grpcAddress, $harness): void {
-            try {
-                $useTls = strpos($grpcAddress, ':443') !== false;
-                $badClient = new \Spooled\Grpc\SpooledGrpcClient(
-                    \Spooled\Grpc\GrpcOptions::fromArray([
-                        'address' => $grpcAddress,
-                        'apiKey' => 'invalid-key',
-                        'secure' => $useTls,
-                    ]),
-                );
-                $badClient->queue->enqueue([
-                    'queueName' => 'test',
-                    'payload' => ['test' => true],
-                ]);
-
-                throw new \RuntimeException('Should have thrown');
-            } catch (\Throwable $e) {
-                $harness->log('Correctly rejected invalid API key');
-            }
+        $harness->runTest('gRPC Error: Invalid API key', function () use ($grpcAddress): void {
+            $badClient = new \Spooled\Grpc\SpooledGrpcClient(
+                \Spooled\Grpc\GrpcOptions::fromArray([
+                    'address' => $grpcAddress,
+                    'apiKey' => 'invalid-key',
+                    'secure' => strpos($grpcAddress, ':443') !== false,
+                ]),
+            );
+            expectFailure(fn () => $badClient->queue->enqueue([
+                'queueName' => 'test',
+                'payload' => ['test' => true],
+            ]), 'API key', \Grpc\STATUS_UNAUTHENTICATED);
         });
 
-        $harness->runTest('gRPC Error: Heartbeat for unknown worker', function () use ($grpcClient, $harness): void {
-            try {
-                $grpcClient->workers->heartbeat([
-                    'workerId' => 'non-existent-worker-id',
-                ]);
-
-                throw new \RuntimeException('Should have thrown');
-            } catch (\Throwable $e) {
-                $harness->log('Correctly threw for unknown worker heartbeat');
-            }
+        $harness->runTest('gRPC Error: Heartbeat for unknown worker', function () use ($grpcClient): void {
+            // The API does not fail this call, it answers that it knows no such worker.
+            $result = $grpcClient->workers->heartbeat(['workerId' => 'non-existent-worker-id']);
+            assertEqual($result['acknowledged'], false, 'acknowledged');
         });
 
         $harness->runTest('gRPC Error: Deregister unknown worker', function () use ($grpcClient, $harness): void {
@@ -3738,12 +3667,7 @@ function testGrpcErrors(TestHarness $harness, string $testPrefix, string $grpcAd
         });
 
     } finally {
-        if ($grpcClient) {
-            try {
-                $grpcClient->close();
-            } catch (\Throwable $e) {
-            }
-        }
+        $grpcClient->close();
     }
 }
 
@@ -3763,6 +3687,8 @@ function testGrpcTierLimits(SpooledClient $client, TestHarness $harness, string 
     $grpcConnected = false;
 
     $harness->runTest('gRPC Tier: Test with main org', function () use ($grpcAddress, $apiKey, $queueName, $harness): void {
+        $grpcClient = null;
+
         try {
             $useTls = strpos($grpcAddress, ':443') !== false;
             $grpcClient = new \Spooled\Grpc\SpooledGrpcClient(
@@ -3790,10 +3716,8 @@ function testGrpcTierLimits(SpooledClient $client, TestHarness $harness, string 
 
             // Cleanup
             $grpcClient->workers->deregister(['workerId' => $reg['workerId']]);
-            $grpcClient->close();
-
-        } catch (\Throwable $e) {
-            $harness->log("gRPC tier test: {$e->getMessage()}");
+        } finally {
+            $grpcClient?->close();
         }
     });
 }

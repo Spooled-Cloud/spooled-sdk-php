@@ -6,6 +6,8 @@ namespace Spooled\Resources;
 
 use Spooled\Errors\UnsupportedOperationError;
 use Spooled\Http\HttpClient;
+use Spooled\Types\ApiKey;
+use Spooled\Types\CreateOrganizationResponse;
 use Spooled\Types\Job;
 use Spooled\Types\JobList;
 use Spooled\Types\Organization;
@@ -16,6 +18,9 @@ use Spooled\Types\SuccessResponse;
 use Spooled\Types\Worker;
 use Spooled\Types\WorkerList;
 use Spooled\Types\WorkflowList;
+use Spooled\Util\Casing;
+use Spooled\Util\ListQuery;
+use Spooled\Util\PathSegment;
 
 /**
  * Admin resource for administrative operations.
@@ -43,25 +48,46 @@ final class AdminResource extends BaseResource
     }
 
     /**
+     * Create an organization (admin), whatever the registration mode.
+     *
+     * The initial API key is only shown once; save `$result->apiKey->key`.
+     *
+     * @param array<string, mixed> $params {name, slug, billingEmail?, planTier?}
+     */
+    public function createOrganization(array $params): CreateOrganizationResponse
+    {
+        $response = $this->httpClient->post('admin/organizations', $params, [], $this->getAdminHeaders());
+
+        return CreateOrganizationResponse::fromArray($response);
+    }
+
+    /**
      * Get an organization (admin).
      */
     public function getOrganization(string $orgId): Organization
     {
-        $response = $this->httpClient->get("admin/organizations/{$orgId}", [], $this->getAdminHeaders());
+        $response = $this->httpClient->get('admin/organizations/' . PathSegment::id($orgId, 'organization id'), [], $this->getAdminHeaders());
 
-        return Organization::fromArray($response);
+        return Organization::fromArray(self::requireOne($response, 'id'));
     }
 
     /**
      * Update an organization (admin).
      *
+     * Params: `planTier`, `billingEmail`, `settings`, `customLimits` (see
+     * {@see self::setOrganizationLimits()}), `stripeCustomerId` and
+     * `stripeSubscriptionId`. The name cannot be changed here.
+     *
      * @param array<string, mixed> $params
      */
     public function updateOrganization(string $orgId, array $params): Organization
     {
-        $response = $this->httpClient->patch("admin/organizations/{$orgId}", $params, [], $this->getAdminHeaders());
+        if (is_array($params['customLimits'] ?? null)) {
+            $params['customLimits'] = self::limitNames($params['customLimits']);
+        }
+        $response = $this->httpClient->patch('admin/organizations/' . PathSegment::id($orgId, 'organization id'), $params, [], $this->getAdminHeaders());
 
-        return Organization::fromArray($response);
+        return Organization::fromArray(self::requireOne($response, 'id'));
     }
 
     /**
@@ -73,8 +99,8 @@ final class AdminResource extends BaseResource
     public function deleteOrganization(string $orgId, bool $hardDelete = false): SuccessResponse
     {
         $query = $hardDelete ? ['hard_delete' => 'true'] : [];
-        $response = $this->httpClient->delete(
-            "admin/organizations/{$orgId}",
+        $response = $this->deleteRow(
+            'admin/organizations/' . PathSegment::id($orgId, 'organization id'),
             $query,
             $this->getAdminHeaders(),
         );
@@ -83,7 +109,56 @@ final class AdminResource extends BaseResource
     }
 
     /**
+     * Create an API key for an organization (admin).
+     *
+     * The key is only shown once; save `$apiKey->key`.
+     *
+     * @param array<string, mixed> $params {name, queues?, expiresAt?, rateLimit?} (servers up to 0.1.131 ignore the last two)
+     */
+    public function createApiKey(string $orgId, array $params): ApiKey
+    {
+        $response = $this->httpClient->post(
+            'admin/organizations/' . PathSegment::id($orgId, 'organization id') . '/api-keys',
+            $params,
+            [],
+            $this->getAdminHeaders(),
+        );
+
+        return ApiKey::fromArray(self::requireOne($response, 'id'));
+    }
+
+    /**
+     * Reset the usage counters of an organization (admin).
+     */
+    public function resetUsage(string $orgId): SuccessResponse
+    {
+        $response = $this->httpClient->post(
+            'admin/organizations/' . PathSegment::id($orgId, 'organization id') . '/reset-usage',
+            null,
+            [],
+            $this->getAdminHeaders(),
+        );
+
+        return SuccessResponse::fromArray($response);
+    }
+
+    /**
+     * The plan tiers with their limits (admin).
+     *
+     * @return array<array<string, mixed>>
+     */
+    public function listPlans(): array
+    {
+        return $this->httpClient->get('admin/plans', [], $this->getAdminHeaders());
+    }
+
+    /**
      * List jobs.
+     *
+     * Takes the filters of {@see JobsResource::list()}. As with the other job,
+     * queue, worker, schedule and workflow methods here, the admin key does not
+     * reach other organizations: they act on the organization of the client's
+     * own API key.
      *
      * There is no `GET /admin/jobs`. The backend contract is `GET /jobs`.
      *
@@ -91,9 +166,14 @@ final class AdminResource extends BaseResource
      */
     public function listJobs(array $params = []): JobList
     {
+        $params = ListQuery::jobFilters($params);
         $response = $this->httpClient->get('jobs', $params, $this->getAdminHeaders());
 
-        return JobList::fromArray($response);
+        return JobList::fromArray(
+            $response,
+            isset($params['limit']) ? (int) $params['limit'] : null,
+            ListQuery::hasMore($this->httpClient->getLastResponseHeader('X-Has-More')),
+        );
     }
 
     /**
@@ -103,9 +183,9 @@ final class AdminResource extends BaseResource
      */
     public function getJob(string $jobId): Job
     {
-        $response = $this->httpClient->get("jobs/{$jobId}", [], $this->getAdminHeaders());
+        $response = $this->httpClient->get('jobs/' . PathSegment::id($jobId, 'job id'), [], $this->getAdminHeaders());
 
-        return Job::fromArray($response);
+        return Job::fromArray(self::requireOne($response, 'id'));
     }
 
     /**
@@ -117,11 +197,7 @@ final class AdminResource extends BaseResource
      */
     public function cancelJob(string $jobId): Job
     {
-        $this->httpClient->delete("jobs/{$jobId}", [], $this->getAdminHeaders());
-
-        $response = $this->httpClient->get("jobs/{$jobId}", [], $this->getAdminHeaders());
-
-        return Job::fromArray($response);
+        return $this->cancelAndFetch($jobId, $this->getAdminHeaders());
     }
 
     /**
@@ -145,9 +221,9 @@ final class AdminResource extends BaseResource
      */
     public function getWorker(string $workerId): Worker
     {
-        $response = $this->httpClient->get("workers/{$workerId}", [], $this->getAdminHeaders());
+        $response = $this->httpClient->get('workers/' . PathSegment::id($workerId, 'worker id'), [], $this->getAdminHeaders());
 
-        return Worker::fromArray($response);
+        return Worker::fromArray(self::requireOne($response, 'id'));
     }
 
     /**
@@ -159,7 +235,7 @@ final class AdminResource extends BaseResource
     public function deregisterWorker(string $workerId): SuccessResponse
     {
         $response = $this->httpClient->post(
-            "workers/{$workerId}/deregister",
+            'workers/' . PathSegment::id($workerId, 'worker id') . '/deregister',
             null,
             [],
             $this->getAdminHeaders(),
@@ -260,8 +336,8 @@ final class AdminResource extends BaseResource
      */
     public function purgeQueue(string $queueName): SuccessResponse
     {
-        $response = $this->httpClient->delete(
-            "queues/{$queueName}",
+        $response = $this->deleteRow(
+            'queues/' . PathSegment::name($queueName, 'queue name'),
             ['delete_jobs' => 'true'],
             $this->getAdminHeaders(),
         );
@@ -295,18 +371,21 @@ final class AdminResource extends BaseResource
      * There is no `PUT /admin/organizations/{id}/limits`. Custom limits are
      * `PATCH /admin/organizations/{id}` with `custom_limits`.
      *
-     * @param array<string, mixed> $limits
+     * The given limits replace all custom limits; an empty array resets the
+     * organization to the limits of its plan.
+     *
+     * @param array<string, mixed> $limits e.g. `['maxActiveJobs' => 5000]` (or `max_active_jobs`)
      */
     public function setOrganizationLimits(string $orgId, array $limits): Organization
     {
         $response = $this->httpClient->patch(
-            "admin/organizations/{$orgId}",
-            ['customLimits' => $limits],
+            'admin/organizations/' . PathSegment::id($orgId, 'organization id'),
+            ['customLimits' => self::limitNames($limits)],
             [],
             $this->getAdminHeaders(),
         );
 
-        return Organization::fromArray($response);
+        return Organization::fromArray(self::requireOne($response, 'id'));
     }
 
     /**
@@ -323,5 +402,22 @@ final class AdminResource extends BaseResource
         }
 
         return $headers;
+    }
+
+    /**
+     * `custom_limits` is opaque JSON for the HTTP layer, but the API refuses
+     * names it does not know, camelCase ones included.
+     *
+     * @param array<array-key, mixed> $limits
+     * @return array<array-key, mixed>
+     */
+    private static function limitNames(array $limits): array
+    {
+        $named = [];
+        foreach ($limits as $name => $value) {
+            $named[is_string($name) ? Casing::toSnakeCase($name) : $name] = $value;
+        }
+
+        return $named;
     }
 }

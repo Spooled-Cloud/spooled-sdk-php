@@ -33,10 +33,16 @@ final readonly class Webhook
          * To answer that, track what you last sent to `webhooks->update()`.
          */
         public ?string $secret,
+        /** @deprecated The API sends no such setting; always 3. */
         public int $maxRetries,
+        /** @deprecated The API sends no such setting; always null. */
         public ?int $timeout,
-        /** @var array<string, string>|null */
+        /**
+         * @deprecated The API sends no such setting; always null.
+         * @var array<string, string>|null
+         */
         public ?array $headers,
+        /** @deprecated The API sends no such count; always 0. Use getDeliveries(). */
         public int $deliveryCount,
         /**
          * Consecutive failed deliveries. Counted once per delivery, not once per

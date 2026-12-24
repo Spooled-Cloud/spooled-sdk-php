@@ -2,13 +2,13 @@ parameters:
     level: 6
     paths:
         - src
+        - examples
+        - scripts
     excludePaths:
         - src/Grpc/Stubs
     reportUnmatchedIgnoredErrors: false
     treatPhpDocTypesAsCertain: false
     ignoreErrors:
-        # Allow dynamic property access for DTOs during hydration
-        - '#Access to an undefined property#'
         # Suppress errors for optional gRPC classes
         -
             message: '#Class Grpc\\#'

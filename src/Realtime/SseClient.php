@@ -5,11 +5,18 @@ declare(strict_types=1);
 namespace Spooled\Realtime;
 
 use GuzzleHttp\Client as GuzzleClient;
-use GuzzleHttp\Psr7\Utils;
+use GuzzleHttp\Exception\GuzzleException;
 use GuzzleHttp\RequestOptions;
 use JsonException;
+use Psr\Http\Message\StreamInterface;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
+use RuntimeException;
+use Spooled\Errors\NetworkError;
+use Spooled\Errors\RateLimitError;
+use Spooled\Errors\ServerError;
+use Spooled\Errors\SpooledError;
+use Spooled\Util\BaseUrl;
 use Throwable;
 
 /**
@@ -21,10 +28,12 @@ final class SseClient
      * Seconds a single blocking read waits for bytes before the read loop gets
      * control back. It must be above zero: a zero read timeout makes the stream
      * return immediately when idle, so the loop spun at 100% CPU between events.
-     * The server sends a keep-alive comment every 15 s, so this is also the
-     * granularity at which stop() takes effect while the stream is quiet.
+     * The server sends a keep-alive comment only every 15 s, so a read that times
+     * out is normal and says nothing about the connection. This is also the
+     * granularity at which stop() and signal handlers take effect while the
+     * stream is quiet.
      */
-    public const READ_TIMEOUT_SECONDS = 5.0;
+    public const READ_TIMEOUT_SECONDS = 1.0;
 
     /**
      * Seconds without a single byte (events or keep-alive comments) after which
@@ -39,6 +48,9 @@ final class SseClient
      * meant a server that accepts and immediately closes was retried hot.
      */
     private const STABLE_CONNECTION_SECONDS = 30.0;
+
+    /** Longest `Retry-After` (seconds) waited for between two connections. */
+    private const MAX_SERVER_WAIT_SECONDS = 300.0;
 
     private readonly GuzzleClient $guzzle;
 
@@ -68,6 +80,18 @@ final class SseClient
 
     private ?float $connectedAt = null;
 
+    /** The stream has been open at least once: the address is right. */
+    private bool $wasConnected = false;
+
+    /** The bearer token of the current or last connection. */
+    private ?string $presentedToken = null;
+
+    /** The HTTP client is this class's own, not one that was passed in. */
+    private readonly bool $ownHttpClient;
+
+    /** The line that is being received. */
+    private string $partialLine = '';
+
     /** @var array<string, callable> */
     private array $eventHandlers = [];
 
@@ -82,15 +106,17 @@ final class SseClient
         ?GuzzleClient $httpClient = null,
         ?callable $tokenProvider = null,
     ) {
-        $this->baseUrl = rtrim($baseUrl, '/');
+        $this->baseUrl = BaseUrl::root($baseUrl);
         $this->apiKey = $apiKey;
         $this->accessToken = $accessToken;
         $this->tokenProvider = $tokenProvider;
         $this->logger = $logger ?? new NullLogger();
 
+        $this->ownHttpClient = $httpClient === null;
+
         // Injectable for tests and custom transports (proxies, TLS options).
         $this->guzzle = $httpClient ?? new GuzzleClient([
-            'base_uri' => $this->baseUrl,
+            'base_uri' => $this->baseUrl . '/',
             RequestOptions::STREAM => true,
             RequestOptions::READ_TIMEOUT => self::READ_TIMEOUT_SECONDS,
             RequestOptions::HEADERS => [
@@ -137,7 +163,11 @@ final class SseClient
     }
 
     /**
-     * Register an event handler.
+     * Register an event handler: an event type as the API sends it (`job.created`,
+     * `job.completed`, `job.failed`, `job.status`, also accepted under its
+     * WebSocket name `job.status_changed`), or `connected`, `reconnecting` and
+     * `error` for the connection itself. `error` also gets the API's own error
+     * events; a problem of the connection is a Throwable under `error`.
      *
      * @param callable(array<string, mixed>): void $callback
      */
@@ -150,6 +180,15 @@ final class SseClient
 
     /**
      * Start listening for events (blocking).
+     *
+     * Reconnects until stop() is called, also when the first attempt fails. Only
+     * an answer of the API that another attempt cannot change ends it: a refused
+     * credential (401), a queue outside the key's scope (403), an unknown address
+     * (404), and a redirect before the first connection. That error goes to the
+     * `error` handler, and is thrown when none is registered. A status that a proxy
+     * sends while the API is away is an outage like any other.
+     *
+     * @throws SpooledError when the API refuses the stream and no `error` handler is registered
      */
     public function listen(): void
     {
@@ -157,11 +196,23 @@ final class SseClient
 
         while ($this->running) {
             $this->connectedAt = null;
+            $retryAfter = null;
 
             try {
                 $this->connect();
             } catch (Throwable $e) {
                 $this->logger->error('SSE connection error', ['error' => $e->getMessage()]);
+                $this->emit('error', ['error' => $e]);
+
+                if ($e instanceof SpooledError && !$e->isTemporary($this->wasConnected) && !$this->hasAnotherToken($e)) {
+                    $this->running = false;
+                    if (!isset($this->eventHandlers['error'])) {
+                        throw $e;
+                    }
+                }
+                if ($e instanceof RateLimitError || $e instanceof ServerError) {
+                    $retryAfter = $e->retryAfter;
+                }
             }
 
             // Check if stop() was called while connected
@@ -176,8 +227,16 @@ final class SseClient
             if ($this->connectedAt !== null && microtime(true) - $this->connectedAt >= self::STABLE_CONNECTION_SECONDS) {
                 $this->reconnectAttempts = 0;
             }
-            $this->reconnect();
+            $this->reconnect($retryAfter);
         }
+    }
+
+    /**
+     * Whether a refused token has been replaced in the meantime.
+     */
+    private function hasAnotherToken(SpooledError $refusal): bool
+    {
+        return $refusal->statusCode === 401 && $this->currentToken() !== $this->presentedToken;
     }
 
     /**
@@ -198,13 +257,47 @@ final class SseClient
 
         $this->logger->info('Connecting to SSE endpoint', ['url' => $url]);
 
-        $response = $this->guzzle->request('GET', $url, [
-            RequestOptions::HEADERS => $headers,
-            RequestOptions::STREAM => true,
-        ]);
+        // Guzzle 8 applies the read timeout to connecting and to the wait for the
+        // answer too. The short one is for reading the stream, so it is set once
+        // the answer is there. Guzzle 7 has no such option and needs none of this.
+        $transport = null;
+        $slowStart = [];
+        if ($this->ownHttpClient && defined(RequestOptions::class . '::STREAM_FACTORY')) {
+            $transport = new TransportCapture();
+            $slowStart = [
+                RequestOptions::READ_TIMEOUT => self::IDLE_TIMEOUT_SECONDS,
+                // RequestOptions::STREAM_FACTORY, which Guzzle 7 does not have.
+                'stream_factory' => $transport,
+            ];
+        }
+
+        try {
+            $response = $this->guzzle->request('GET', $url, [
+                RequestOptions::HEADERS => $headers,
+                RequestOptions::STREAM => true,
+                RequestOptions::HTTP_ERRORS => false,
+                // As in HttpClient: a redirect is an answer to report, not to follow.
+                RequestOptions::ALLOW_REDIRECTS => false,
+            ] + $slowStart + $this->filterQuery());
+        } catch (GuzzleException $e) {
+            throw new NetworkError('SSE connection failed: ' . $e->getMessage(), $e);
+        }
+
+        $transport?->setReadTimeout(self::READ_TIMEOUT_SECONDS);
 
         $body = $response->getBody();
+        $status = $response->getStatusCode();
+        if ($status >= 300 && $status < 400) {
+            throw SpooledError::redirect($status, $response->getHeaderLine('Location'), $this->baseUrl . '/' . $url);
+        }
+        if ($status >= 400) {
+            throw SpooledError::fromResponse($status, self::errorBody($body), array_map(
+                static fn (array $values): string => $values[0] ?? '',
+                $response->getHeaders(),
+            ));
+        }
         $this->connectedAt = microtime(true);
+        $this->wasConnected = true;
         // The backoff is reset in listen() once the connection proves stable,
         // not here: a server that accepts and then closes straight away must
         // keep backing off.
@@ -212,42 +305,31 @@ final class SseClient
         $this->emit('connected', []);
 
         $buffer = '';
-        $partialLine = '';
+        $this->partialLine = '';
         $lastByteAt = microtime(true);
 
-        // Read line by line. A fixed-size read ($body->read(1024)) on Guzzle's
-        // streaming body waits until that many bytes arrive, so after the first
-        // small frame nothing surfaced until ~1 KB of later events had queued
-        // up: in practice, SSE events never reached subscribers. readLine()
-        // returns as soon as a line is complete.
-        while ($this->running && !$body->eof()) {
-            $line = Utils::readLine($body);
+        while ($this->running) {
+            $received = strlen($this->partialLine);
+            $line = $this->readLine($body);
+            if ($line === false) {
+                break; // The server closed the stream.
+            }
 
-            if ($line === '') {
-                // The read timed out with nothing to read. Keep waiting, but
-                // give up on a connection that has gone completely silent.
+            if ($line !== null || strlen($this->partialLine) !== $received) {
+                $lastByteAt = microtime(true);
+            }
+
+            if ($line === null) {
+                // The read timed out. Keep waiting, but give up on a connection
+                // that has gone completely silent.
                 if (microtime(true) - $lastByteAt >= self::IDLE_TIMEOUT_SECONDS) {
                     $this->logger->warning('SSE stream idle, reconnecting');
 
                     break;
                 }
-                // Back off a little so a stream that returns '' without
-                // blocking can never turn this loop into a busy spin.
-                usleep(10_000);
 
                 continue;
             }
-
-            $lastByteAt = microtime(true);
-
-            // A read timeout can cut a line in half; only act on whole lines.
-            $line = $partialLine . $line;
-            if (!str_ends_with($line, "\n")) {
-                $partialLine = $line;
-
-                continue;
-            }
-            $partialLine = '';
 
             // A blank line ends an event.
             if (rtrim($line, "\r\n") === '') {
@@ -267,6 +349,72 @@ final class SseClient
     }
 
     /**
+     * The next line, null when the read timed out first, false at the end of the
+     * stream.
+     *
+     * Read byte by byte: on Guzzle's streaming body a fixed-size read could wait
+     * until that many bytes had arrived. A read that times out makes Guzzle throw
+     * "Unable to read from stream", which looked like a broken connection: every
+     * quiet period of a few seconds ended the stream, and events were lost until
+     * the reconnect. The stream itself is fine and can be read on.
+     */
+    private function readLine(StreamInterface $body): string|false|null
+    {
+        while (true) {
+            try {
+                $byte = $body->read(1);
+            } catch (RuntimeException $e) {
+                if ($body->getMetadata('timed_out') === true) {
+                    return null;
+                }
+
+                throw new NetworkError('SSE stream broke off: ' . $e->getMessage(), $e);
+            }
+
+            if ($byte === '') {
+                if ($body->eof()) {
+                    return false;
+                }
+                // Back off a little so a stream that returns '' without
+                // blocking can never turn the loop into a busy spin.
+                usleep(10_000);
+
+                return null;
+            }
+
+            $this->partialLine .= $byte;
+            if ($byte === "\n") {
+                $line = $this->partialLine;
+                $this->partialLine = '';
+
+                return $line;
+            }
+        }
+    }
+
+    /**
+     * The body of a refusal, as far as it arrives at once.
+     */
+    private static function errorBody(StreamInterface $body): string
+    {
+        $text = '';
+
+        try {
+            while (strlen($text) < 65_536 && !$body->eof()) {
+                $chunk = $body->read(8_192);
+                if ($chunk === '') {
+                    break;
+                }
+                $text .= $chunk;
+            }
+        } catch (RuntimeException) {
+            // The status alone has to do.
+        }
+
+        return $text;
+    }
+
+    /**
      * Process a single SSE event.
      */
     private function processEvent(string $eventData): void
@@ -283,9 +431,11 @@ final class SseClient
         ]);
 
         // Dispatch to type-specific handlers
-        if (isset($this->eventHandlers[$event['type']])) {
+        $handler = $this->eventHandlers[$event['type']]
+            ?? ($event['type'] === 'job.status' ? $this->eventHandlers['job.status_changed'] ?? null : null);
+        if ($handler !== null) {
             try {
-                ($this->eventHandlers[$event['type']])($event);
+                $handler($event);
             } catch (Throwable $e) {
                 $this->logger->warning('Event handler error', ['error' => $e->getMessage()]);
             }
@@ -346,6 +496,8 @@ final class SseClient
         if ($event['data'] === '') {
             return null;
         }
+        // The key that holds the same over WebSocket, where `type` is `JobFailed`.
+        $event['name'] = $event['type'];
 
         // Try to parse JSON data
         try {
@@ -416,12 +568,12 @@ final class SseClient
     /**
      * Handle reconnection with backoff.
      */
-    private function reconnect(): void
+    private function reconnect(?float $retryAfter = null): void
     {
         $this->reconnectAttempts++;
-        $delay = min(
-            $this->reconnectDelay * (2 ** ($this->reconnectAttempts - 1)),
-            $this->maxReconnectDelay,
+        $delay = (int) max(
+            min($this->reconnectDelay * (2 ** ($this->reconnectAttempts - 1)), $this->maxReconnectDelay),
+            min($retryAfter ?? 0.0, self::MAX_SERVER_WAIT_SECONDS) * 1000,
         );
 
         $this->logger->info('Reconnecting in {delay}ms', ['delay' => $delay]);
@@ -439,8 +591,31 @@ final class SseClient
      */
     private function buildUrl(): string
     {
-        // Default to general events endpoint
-        return '/api/v1/events';
+        // Relative, so that a path in the base URL (a proxy prefix) is kept.
+        return 'api/v1/events';
+    }
+
+    /**
+     * Let the server filter when there is one subscription and nothing else that
+     * wants events. It also answers 403 for a queue outside the key's scope;
+     * without the filter such a subscription waited forever.
+     *
+     * @return array{query?: array<string, string>} Guzzle options
+     */
+    private function filterQuery(): array
+    {
+        $typed = array_diff(array_keys($this->eventHandlers), ['connected', 'reconnecting', 'error']);
+        if ($typed !== [] || count($this->subscriptions) !== 1) {
+            return [];
+        }
+
+        [$kind, $name] = explode(':', (string) array_key_first($this->subscriptions), 2) + [1 => ''];
+
+        return match ($kind) {
+            'queue' => [RequestOptions::QUERY => ['queue' => $name]],
+            'job' => [RequestOptions::QUERY => ['job_id' => $name]],
+            default => [],
+        };
     }
 
     /**
@@ -457,21 +632,24 @@ final class SseClient
 
         // Data-plane auth: the backend reads `Authorization: Bearer <token>`
         // (a JWT or a raw API key). It does NOT read X-API-Key for SSE.
-        $accessToken = $this->accessToken;
-        if ($this->tokenProvider !== null) {
-            $provided = ($this->tokenProvider)();
-            if (is_string($provided) && $provided !== '') {
-                $accessToken = $provided;
-            }
-        }
-
-        if ($accessToken !== null && $accessToken !== '') {
-            $headers['Authorization'] = 'Bearer ' . $accessToken;
-        } elseif ($this->apiKey !== null && $this->apiKey !== '') {
-            $headers['Authorization'] = 'Bearer ' . $this->apiKey;
+        $this->presentedToken = $this->currentToken();
+        if ($this->presentedToken !== null) {
+            $headers['Authorization'] = 'Bearer ' . $this->presentedToken;
         }
 
         return $headers;
+    }
+
+    private function currentToken(): ?string
+    {
+        $provided = $this->tokenProvider !== null ? ($this->tokenProvider)() : null;
+        foreach ([$provided, $this->accessToken, $this->apiKey] as $token) {
+            if (is_string($token) && $token !== '') {
+                return $token;
+            }
+        }
+
+        return null;
     }
 
     /**

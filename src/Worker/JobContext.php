@@ -27,7 +27,7 @@ final class JobContext
         public readonly int $retryCount,
         /** Maximum retries allowed */
         public readonly int $maxRetries,
-        /** Job metadata */
+        /** @deprecated A job has no metadata; the worker always leaves this empty. */
         public readonly array $metadata = [],
         /** Parent worker instance */
         private readonly ?SpooledWorker $worker = null,
@@ -122,7 +122,8 @@ final class JobContext
     }
 
     /**
-     * Set job result (any JSON).
+     * Set job result (any JSON). It is stored when the handler returns nothing
+     * (or null); a value the handler returns wins.
      */
     public function setResult(mixed $result): void
     {

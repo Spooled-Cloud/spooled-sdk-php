@@ -13,58 +13,20 @@ use Spooled\Config\CircuitBreakerConfig;
 use Spooled\Config\ClientOptions;
 use Spooled\Config\RetryConfig;
 use Spooled\Errors\ConflictError;
-use Spooled\Errors\NetworkError;
+use Spooled\Errors\NotFoundError;
 use Spooled\Errors\RateLimitError;
 use Spooled\Errors\ServerError;
+use Spooled\Errors\SpooledError;
 use Spooled\Errors\TimeoutError;
 use Spooled\Resources\JobsResource;
 use Spooled\Resources\WorkersResource;
 use Spooled\SpooledClient;
 use Spooled\Types\ClaimedJob;
+use Spooled\Types\JobStatus;
 use Spooled\Util\FailureText;
+use Spooled\Util\JsonText;
 use Spooled\Version;
 use Throwable;
-
-/**
- * Worker state constants.
- */
-enum WorkerState: string
-{
-    case IDLE = 'idle';
-    case STARTING = 'starting';
-    case RUNNING = 'running';
-    case STOPPING = 'stopping';
-    case STOPPED = 'stopped';
-    case ERROR = 'error';
-}
-
-/**
- * Worker event types.
- */
-enum WorkerEvent: string
-{
-    case STARTED = 'started';
-    case STOPPED = 'stopped';
-    case ERROR = 'error';
-    case JOB_CLAIMED = 'job:claimed';
-    case JOB_STARTED = 'job:started';
-    case JOB_COMPLETED = 'job:completed';
-    case JOB_FAILED = 'job:failed';
-    case JOB_TIMEOUT = 'job:timeout';
-}
-
-/**
- * Active job tracking.
- */
-final class ActiveJob
-{
-    public function __construct(
-        public readonly ClaimedJob $job,
-        public readonly DateTimeImmutable $startedAt,
-        public bool $cancelled = false,
-    ) {
-    }
-}
 
 /**
  * Spooled Worker - processes jobs from a queue.
@@ -131,6 +93,24 @@ class SpooledWorker
      */
     private const RENEWAL_TIMEOUT_GRACE_SECONDS = 2.0;
 
+    /** First pause (seconds) between two rounds of sending an acknowledgement the API did not answer; it doubles. */
+    private const SETTLE_RETRY_SECONDS = 1.0;
+
+    private const SETTLE_MAX_RETRY_SECONDS = 30.0;
+
+    /** An acknowledgement that the API fails for this long while it accepts other calls is given up. */
+    private const SETTLE_GIVE_UP_SECONDS = 60.0;
+
+    /** Longest time limit of a worker heartbeat sent while an acknowledgement waits. */
+    private const MAX_HEARTBEAT_BUDGET_SECONDS = 5.0;
+
+    private const MIN_POLL_INTERVAL_MILLIS = 100;
+
+    /** Longest `Retry-After` waited for between two claims: the worker heartbeat must not stop. */
+    private const MAX_CLAIM_WAIT_SECONDS = 30.0;
+
+    private const MIN_WORKER_HEARTBEAT_INTERVAL_SECONDS = 0.1;
+
     /** A worker heartbeat in the child may not block longer than this share of the safe lease time. */
     private const MIN_WORKER_HEARTBEAT_BUDGET_SECONDS = 0.05;
 
@@ -165,8 +145,14 @@ class SpooledWorker
     /** True only while the user handler is on the stack; gates the timeout alarm. */
     private bool $handlerRunning = false;
 
-    /** Absolute microtime at which the running handler exceeds its job timeout. */
-    private ?float $jobDeadline = null;
+    /** When (microtime) the running handler is aborted for its job timeout next. */
+    private ?float $nextTimeoutAbort = null;
+
+    /** When (microtime) the running handler was last aborted for the shutdown timeout. */
+    private ?float $lastShutdownAbort = null;
+
+    /** The first abort raised in the running handler; still set when the handler caught it. */
+    private JobTimeoutError|ShutdownTimeoutError|null $abort = null;
 
     /** @var callable|int|null */
     private mixed $previousAlarmHandler = null;
@@ -254,8 +240,9 @@ class SpooledWorker
      *
      * The return value is stored as the job's result. An array or object is
      * that JSON value. A string, number, or bool is stored as itself, not
-     * wrapped in {"result": ...}. Null is stored as SQL NULL. A value
-     * json_encode cannot represent fails the job.
+     * wrapped in {"result": ...}. For null (or no return) the value given to
+     * `JobContext::setResult()` is stored, else SQL NULL. A value json_encode
+     * cannot represent fails the job.
      *
      * @param callable(JobContext): mixed $handler
      */
@@ -392,7 +379,7 @@ class SpooledWorker
         }
 
         $this->state = WorkerState::STOPPING;
-        $this->stopRequestedAt = microtime(true);
+        $this->stopRequestedAt = $this->settleClock();
         $this->debug('Stop requested; the running job, if any, may finish');
 
         // Start the shutdown clock for a handler that is already running.
@@ -418,7 +405,7 @@ class SpooledWorker
             // Check capacity
             $availableSlots = $this->config->concurrency - count($this->activeJobs);
             if ($availableSlots <= 0) {
-                $this->sleep($this->config->pollInterval);
+                $this->pause();
                 continue;
             }
 
@@ -434,12 +421,12 @@ class SpooledWorker
                 $this->processClaimedJobs($result->jobs);
 
                 if (count($result->jobs) === 0) {
-                    $this->sleep($this->config->pollInterval);
+                    $this->pause();
                 }
             } catch (Throwable $e) {
                 $this->debug("Poll failed: {$e->getMessage()}");
                 $this->emit(WorkerEvent::ERROR->value, ['error' => $e]);
-                $this->sleep($this->config->pollInterval);
+                $this->pause(self::retryAfter($e));
             }
         }
     }
@@ -505,6 +492,7 @@ class SpooledWorker
         $handlerStarted = false;
         $returned = false;
         $result = null;
+        $abort = null;
 
         try {
             $this->startLeaseRenewal($activeJob, $pendingJobs);
@@ -515,7 +503,7 @@ class SpooledWorker
                 $result = ($this->handler)($context);
                 $returned = true;
             } finally {
-                $this->endHandlerGuard();
+                $abort = $this->endHandlerGuard();
                 // Renewal must be fully cancelled and reaped before settlement so
                 // it can never race complete/fail or renew a replacement lease.
                 $this->stopLeaseRenewal();
@@ -527,13 +515,25 @@ class SpooledWorker
                 return;
             }
 
+            if ($abort !== null) {
+                // The handler caught the abort and went on past its deadline.
+                $this->settleAbortedJob($job, $abort, false, null);
+
+                return;
+            }
+
             // Completes even when stop() was requested meanwhile: a handler that
             // finished must never have its result dropped.
+            $result ??= $context->getResult();
             $this->completeJob($job, $result);
         } catch (LeaseLostException $e) {
             $activeJob->cancelled = true;
             $this->reportWorkerError($e, $job, 'renew');
         } catch (JobTimeoutError|ShutdownTimeoutError $e) {
+            // Again: the alarm may have landed after the handler had returned,
+            // in the middle of the clean-up above.
+            $this->endHandlerGuard();
+            $this->stopLeaseRenewal();
             $this->settleAbortedJob($job, $e, $returned, $result);
         } catch (Throwable $e) {
             if (!$handlerStarted) {
@@ -620,10 +620,7 @@ class SpooledWorker
                 $params['leaseId'] = $job->leaseId;
             }
 
-            $response = $this->client->jobs->complete($job->id, $params);
-            if (($response['success'] ?? true) !== true) {
-                throw new RuntimeException("Completion rejected for job {$job->id}");
-            }
+            $this->settle($job, fn (): array => $this->client->jobs->complete($job->id, $params), $params);
 
             $this->completedJobs++;
             $this->emit(WorkerEvent::JOB_COMPLETED->value, [
@@ -637,6 +634,152 @@ class SpooledWorker
         } catch (Throwable $e) {
             $this->reportWorkerError($e, $job, 'complete');
         }
+    }
+
+    /**
+     * Send an acknowledgement until the API has answered it.
+     *
+     * An API that restarts just when a job ends must not cost the result: one
+     * call with its retries gives up after a few seconds, long before the lease
+     * ends. The lease was renewed at the latest when the handler ended, so it is
+     * over one lease length later. Until then the API decides, because every
+     * attempt carries the lease id. Once stop() was called, the shutdown timeout
+     * bounds this too.
+     *
+     * The pauses grow, and the worker goes on sending its own heartbeat. When the
+     * API accepts that and itself still answers this one call with a 5xx after a
+     * minute, the job is the problem: it is given up, so that the others do not
+     * wait for its lease.
+     *
+     * @param callable(): array<string, mixed> $send
+     * @param array<string, mixed> $params What is sent: a `result` or an `error`
+     */
+    private function settle(ClaimedJob $job, callable $send, array $params): void
+    {
+        $startedAt = $this->settleClock();
+        $leaseEndsAt = $startedAt + $this->config->leaseDuration;
+        $pause = self::SETTLE_RETRY_SECONDS;
+        $apiWorks = false;
+
+        while (true) {
+            try {
+                $confirmed = $send()['success'] ?? null;
+                if ($confirmed === true) {
+                    return;
+                }
+                if ($confirmed !== null) {
+                    throw new RuntimeException("The API rejected the acknowledgement of job {$job->id}");
+                }
+                $error = SpooledError::invalidResponse(200, 'it does not confirm the acknowledgement');
+            } catch (SpooledError $e) {
+                // The API was there when the job was claimed: a redirect is an outage, too.
+                if (!$e->isTemporary(true)) {
+                    $stored = $this->isStored($job, $e, $params);
+                    if ($stored === true) {
+                        return;
+                    }
+                    if ($stored === false) {
+                        throw $e;
+                    }
+                }
+                $error = $e;
+            }
+
+            if ($apiWorks
+                && $error instanceof ServerError
+                && !$error->isForeignAnswer()
+                && $this->settleClock() - $startedAt >= self::SETTLE_GIVE_UP_SECONDS) {
+                throw $error;
+            }
+
+            // The last attempt starts a moment before the lease ends, also when the
+            // server asked for a longer wait: after that nothing can be saved.
+            $left = min($leaseEndsAt, $this->shutdownDeadline() ?? INF) - $this->settleClock() - self::SETTLE_RETRY_SECONDS;
+            if ($left <= 0) {
+                throw $error;
+            }
+            if ($this->stopRequestedAt !== null) {
+                $pause = self::SETTLE_RETRY_SECONDS;
+            }
+
+            $this->logger->warning("[SpooledWorker] Job {$job->id} is not acknowledged yet, trying again: {$error->getMessage()}");
+            $apiWorks = $this->waitOnline(min($left, max($pause, self::retryAfter($error) ?? 0.0)));
+            $pause = min($pause * 2, self::SETTLE_MAX_RETRY_SECONDS);
+        }
+    }
+
+    /**
+     * Wait between two acknowledgements and keep the worker online meanwhile: the
+     * scheduler marks one offline after two minutes without a heartbeat. A stop
+     * request ends the wait.
+     *
+     * @return bool Whether the API accepted a worker heartbeat
+     */
+    private function waitOnline(float $seconds): bool
+    {
+        $until = $this->settleClock() + $seconds;
+        $stopping = $this->stopRequestedAt !== null;
+        $accepted = false;
+
+        while (($remaining = $until - $this->settleClock()) > 0) {
+            // It has to end before the next attempt, which matters more.
+            $accepted = $this->maybeWorkerHeartbeat($remaining) || $accepted;
+            $this->settleWait(max(0.0, min(self::IDLE_SLICE_MICROS / 1_000_000, $until - $this->settleClock())));
+            $this->dispatchSignals();
+
+            // @phpstan-ignore-next-line stop() may have been called from a signal handler
+            if (!$stopping && $this->stopRequestedAt !== null) {
+                break;
+            }
+        }
+
+        return $accepted;
+    }
+
+    /**
+     * Whether a refused acknowledgement is stored all the same: an earlier attempt
+     * was carried out and only its answer was lost. Null when the API cannot say
+     * it just now.
+     *
+     * The job itself is the proof, not the refusal. A 409 also means that the lease
+     * is gone, and the attempts seen here do not tell either: cURL repeats a
+     * request on its own when a kept-alive connection breaks.
+     *
+     * @param array<string, mixed> $params
+     */
+    private function isStored(ClaimedJob $job, SpooledError $refusal, array $params): ?bool
+    {
+        if (!$refusal instanceof ConflictError && !$refusal instanceof NotFoundError) {
+            return false;
+        }
+
+        try {
+            $stored = $this->client->jobs->get($job->id);
+        } catch (SpooledError $e) {
+            return $e->isTemporary(true) ? null : false;
+        }
+
+        if (!isset($params['error'])) {
+            if ($stored->status !== JobStatus::COMPLETED->value) {
+                return false;
+            }
+
+            // It keeps the lease it was completed with. The result is no proof of its
+            // own: another worker may have returned the same one.
+            return $stored->leaseId !== null && $job->leaseId !== null
+                ? $stored->leaseId === $job->leaseId
+                : JsonText::same($stored->result, JsonText::withoutNul($params['result'] ?? null));
+        }
+
+        // When the lease ran out instead, the API has put an error of its own there;
+        // when another worker has failed the job since, the count went up twice.
+        return FailureText::isStoredAs((string) $params['error'], $stored->error)
+            && $stored->retryCount === min($job->retryCount + 1, $job->maxRetries);
+    }
+
+    private static function retryAfter(Throwable $error): ?float
+    {
+        return $error instanceof RateLimitError || $error instanceof ServerError ? $error->retryAfter : null;
     }
 
     /**
@@ -687,10 +830,7 @@ class SpooledWorker
                 $params['leaseId'] = $job->leaseId;
             }
 
-            $response = $this->client->jobs->fail($job->id, $params);
-            if (($response['success'] ?? true) !== true) {
-                throw new RuntimeException("Failure settlement rejected for job {$job->id}");
-            }
+            $this->settle($job, fn (): array => $this->client->jobs->fail($job->id, $params), $params);
 
             $this->failedJobs++;
             $this->emit(WorkerEvent::JOB_FAILED->value, [
@@ -828,7 +968,7 @@ class SpooledWorker
     ): void {
         $leaseDuration = $this->config->leaseDuration;
         $renewEverySeconds = max(0.000001, $leaseDuration * $this->config->heartbeatFraction);
-        $heartbeatEverySeconds = max(0.001, $this->config->heartbeatInterval / 1000);
+        $heartbeatEverySeconds = $this->workerHeartbeatIntervalSeconds();
 
         $startedAt = microtime(true);
         $leases = [$job->id => ['job' => $job, 'deadline' => $startedAt + $leaseDuration, 'current' => true]];
@@ -902,16 +1042,24 @@ class SpooledWorker
 
                 $response = $renewalJobs->heartbeat($job->id, $params);
                 $this->exitIfOrphaned($parentPid);
-                if (($response['success'] ?? true) !== true) {
+                $confirmed = $response['success'] ?? null;
+                if ($confirmed === null) {
+                    throw SpooledError::invalidResponse(200, 'it does not confirm the renewal');
+                }
+                if ($confirmed !== true) {
                     $this->handleLostLease($leases, $id, $parentPid);
 
                     continue;
                 }
 
                 $leases[$id]['deadline'] = microtime(true) + $this->config->leaseDuration;
-            } catch (ConflictError) {
-                $this->handleLostLease($leases, $id, $parentPid);
-            } catch (NetworkError|RateLimitError|ServerError|TimeoutError) {
+            } catch (Throwable $e) {
+                if (!$e instanceof SpooledError || !$e->isTemporary(true)) {
+                    $this->handleLostLease($leases, $id, $parentPid);
+
+                    continue;
+                }
+
                 $remainingMicros = (int) (($lease['deadline'] - microtime(true)) * 1_000_000);
                 if ($remainingMicros <= $this->renewalSafetyMarginMicros()) {
                     $this->handleLostLease($leases, $id, $parentPid);
@@ -921,8 +1069,6 @@ class SpooledWorker
 
                 $delaySeconds = max(1, min(1_000_000, $remainingMicros - $this->renewalSafetyMarginMicros())) / 1_000_000;
                 $retryInSeconds = $retryInSeconds === null ? $delaySeconds : min($retryInSeconds, $delaySeconds);
-            } catch (Throwable) {
-                $this->handleLostLease($leases, $id, $parentPid);
             }
         }
 
@@ -1150,33 +1296,51 @@ class SpooledWorker
         ]);
     }
 
+    private function workerHeartbeatIntervalSeconds(): float
+    {
+        return max(self::MIN_WORKER_HEARTBEAT_INTERVAL_SECONDS, $this->config->heartbeatInterval / 1000);
+    }
+
     /**
      * Send worker heartbeat if interval elapsed.
+     *
+     * @param float|null $budget Seconds it may take, without retries; null for the client's own settings
+     * @return bool Whether one was sent and accepted
      */
-    private function maybeWorkerHeartbeat(): void
+    private function maybeWorkerHeartbeat(?float $budget = null): bool
     {
-        if (!$this->workerId) {
-            return;
+        if (!$this->workerId || ($budget !== null && $budget < self::MIN_WORKER_HEARTBEAT_BUDGET_SECONDS)) {
+            return false;
         }
 
-        $now = microtime(true);
-        $interval = $this->config->heartbeatInterval / 1000; // Convert ms to seconds
+        $now = $this->settleClock();
+        $interval = $this->workerHeartbeatIntervalSeconds();
 
         if ($this->lastWorkerHeartbeat !== null && ($now - $this->lastWorkerHeartbeat) < $interval) {
-            return;
+            return false;
         }
 
         try {
-            $this->client->workers->heartbeat($this->workerId, [
+            $workers = $budget === null
+                ? $this->client->workers
+                : $this->createRenewalWorkersResource($this->renewalClientOptions(
+                    $this->client->getOptions(),
+                    min($budget, self::MAX_HEARTBEAT_BUDGET_SECONDS),
+                ));
+            $workers->heartbeat($this->workerId, [
                 'currentJobs' => count($this->activeJobs),
                 'status' => 'healthy',
             ]);
             $this->lastWorkerHeartbeat = $now;
+
+            return true;
         } catch (Throwable $e) {
             $this->debug("Worker heartbeat failed: {$e->getMessage()}");
             // The call already retried; do not hammer an unreachable API on every
             // poll. Try again after a few seconds (sooner if the interval is shorter).
             $this->lastWorkerHeartbeat = $now - $interval + min($interval, self::WORKER_HEARTBEAT_RETRY_SECONDS);
+
+            return false;
         }
     }
 
@@ -1191,7 +1355,9 @@ class SpooledWorker
      */
     private function beginHandlerGuard(ClaimedJob $job): void
     {
-        $this->jobDeadline = $job->timeoutSeconds > 0 ? microtime(true) + $job->timeoutSeconds : null;
+        $this->nextTimeoutAbort = $job->timeoutSeconds > 0 ? microtime(true) + $job->timeoutSeconds : null;
+        $this->lastShutdownAbort = null;
+        $this->abort = null;
         $this->previousAlarmHandler = pcntl_signal_get_handler(SIGALRM);
         pcntl_signal(SIGALRM, function (): void {
             $this->onHandlerAlarm();
@@ -1200,16 +1366,21 @@ class SpooledWorker
         $this->rearmHandlerAlarm();
     }
 
-    private function endHandlerGuard(): void
+    /** @return JobTimeoutError|ShutdownTimeoutError|null The abort that was raised in the handler, if any */
+    private function endHandlerGuard(): JobTimeoutError|ShutdownTimeoutError|null
     {
         $this->handlerRunning = false;
-        $this->jobDeadline = null;
+        $abort = $this->abort;
+        $this->nextTimeoutAbort = null;
+        $this->abort = null;
         pcntl_alarm(0);
 
         if ($this->previousAlarmHandler !== null) {
             pcntl_signal(SIGALRM, $this->previousAlarmHandler);
             $this->previousAlarmHandler = null;
         }
+
+        return $abort;
     }
 
     /**
@@ -1218,7 +1389,7 @@ class SpooledWorker
      */
     private function rearmHandlerAlarm(): void
     {
-        $deadlines = array_filter([$this->jobDeadline, $this->shutdownDeadline()], static fn (?float $d): bool => $d !== null);
+        $deadlines = array_filter([$this->nextTimeoutAbort, $this->nextShutdownAbort()], static fn (?float $d): bool => $d !== null);
         if ($deadlines === []) {
             pcntl_alarm(0);
 
@@ -1235,8 +1406,19 @@ class SpooledWorker
             : $this->stopRequestedAt + $this->config->shutdownTimeout / 1000;
     }
 
+    private function nextShutdownAbort(): ?float
+    {
+        return $this->lastShutdownAbort !== null
+            ? $this->lastShutdownAbort + $this->config->leaseDuration
+            : $this->shutdownDeadline();
+    }
+
     /**
      * SIGALRM handler: abort the running handler once a deadline has passed.
+     *
+     * The alarm stays armed. A handler that catches everything goes on after the
+     * abort, and one that is still running a lease length later may work beside
+     * the next owner of the job: it is aborted again.
      */
     private function onHandlerAlarm(): void
     {
@@ -1245,21 +1427,24 @@ class SpooledWorker
         }
 
         $now = microtime(true);
-        if ($this->jobDeadline !== null && $now >= $this->jobDeadline) {
-            $this->handlerRunning = false;
-
-            throw new JobTimeoutError('Job timeout exceeded');
+        $raise = null;
+        if ($this->nextTimeoutAbort !== null && $now >= $this->nextTimeoutAbort) {
+            $this->nextTimeoutAbort = $now + $this->config->leaseDuration;
+            $raise = new JobTimeoutError('Job timeout exceeded');
+        } elseif (($this->nextShutdownAbort() ?? INF) <= $now) {
+            $this->lastShutdownAbort = $now;
+            $raise = new ShutdownTimeoutError('Worker shutdown timeout');
         }
 
-        $shutdownDeadline = $this->shutdownDeadline();
-        if ($shutdownDeadline !== null && $now >= $shutdownDeadline) {
-            $this->handlerRunning = false;
-
-            throw new ShutdownTimeoutError('Worker shutdown timeout');
-        }
-
-        // Woke before any deadline (second rounding, or a deadline that moved): wait for the rest.
+        // Also when it woke before any deadline (second rounding, or a deadline
+        // that moved): wait for the rest.
         $this->rearmHandlerAlarm();
+
+        if ($raise !== null) {
+            $this->abort ??= $raise;
+
+            throw $raise;
+        }
     }
 
     /**
@@ -1325,11 +1510,37 @@ class SpooledWorker
     }
 
     /**
+     * The clock of an acknowledgement and of stop(), in seconds.
+     *
+     * @internal
+     */
+    protected function settleClock(): float
+    {
+        return microtime(true);
+    }
+
+    /** @internal */
+    protected function settleWait(float $seconds): void
+    {
+        usleep((int) ($seconds * 1_000_000));
+    }
+
+    /**
      * Debug log.
      */
     private function debug(string $message): void
     {
         $this->logger->debug("[SpooledWorker] {$message}");
+    }
+
+    /**
+     * Wait for the poll interval, or longer when the server asked for it.
+     */
+    private function pause(?float $retryAfterSeconds = null): void
+    {
+        $interval = $this->config->pollInterval > 0 ? $this->config->pollInterval : self::MIN_POLL_INTERVAL_MILLIS;
+
+        $this->sleep(max($interval, (int) (min($retryAfterSeconds ?? 0.0, self::MAX_CLAIM_WAIT_SECONDS) * 1000)));
     }
 
     /**

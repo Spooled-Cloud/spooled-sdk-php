@@ -87,9 +87,7 @@ final class DashboardResource extends BaseResource
      */
     private function dashboard(array $params = []): array
     {
-        $data = $this->httpClient->get('dashboard', $params);
-
-        return is_array($data) ? $data : [];
+        return $this->httpClient->get('dashboard', $params);
     }
 
     /**

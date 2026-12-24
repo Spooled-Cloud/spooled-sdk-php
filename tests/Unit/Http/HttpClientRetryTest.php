@@ -13,7 +13,6 @@ use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\TestCase;
 use Spooled\Config\CircuitBreakerConfig;
 use Spooled\Config\RetryConfig;
-use Spooled\Errors\CircuitBreakerOpenError;
 use Spooled\Errors\NetworkError;
 use Spooled\Errors\RateLimitError;
 use Spooled\Errors\TimeoutError;
@@ -264,25 +263,21 @@ final class HttpClientRetryTest extends TestCase
     }
 
     #[Test]
-    public function a_genuine_429_still_counts_against_the_breaker(): void
+    public function a_burst_of_rate_limited_enqueues_does_not_block_the_next_call(): void
     {
-        $queue = array_fill(0, 3, $this->json(429, '{"message":"slow down"}', ['Retry-After' => '1']));
-        $http = HttpClientFactory::create(
-            $queue,
-            $this->history,
-            new RetryConfig(maxRetries: 0),
-            new CircuitBreakerConfig(failureThreshold: 3),
-        );
+        $queue = array_fill(0, 6, $this->json(429, '{"message":"slow down"}', ['Retry-After' => '1']));
+        $queue[] = $this->json(200, '{"id":"job_1","created":true}');
+        $http = HttpClientFactory::create($queue, $this->history, RetryConfig::disabled(), new CircuitBreakerConfig(failureThreshold: 3));
 
-        for ($i = 0; $i < 3; $i++) {
+        for ($i = 0; $i < 6; $i++) {
             try {
                 $http->post('jobs', ['queueName' => 'q']);
+                $this->fail('expected a RateLimitError');
             } catch (RateLimitError) {
             }
         }
 
-        $this->expectException(CircuitBreakerOpenError::class);
-        $http->post('jobs', ['queueName' => 'q']);
+        $this->assertSame('job_1', (new JobsResource($http))->create(['queue' => 'q', 'payload' => []])->id);
     }
 
     // --- Request encoding ---

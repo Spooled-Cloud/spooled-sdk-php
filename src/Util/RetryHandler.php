@@ -9,6 +9,7 @@ use Psr\Log\LoggerInterface;
 use Spooled\Config\RetryConfig;
 use Spooled\Errors\NetworkError;
 use Spooled\Errors\RateLimitError;
+use Spooled\Errors\ServerError;
 use Spooled\Errors\SpooledError;
 use Spooled\Errors\TimeoutError;
 use Throwable;
@@ -24,6 +25,9 @@ final class RetryHandler
     /** @var array<int> HTTP status codes that should be retried */
     private const RETRYABLE_STATUS_CODES = [408, 429, 500, 502, 503, 504];
 
+    /** `Retry-After` counts whole seconds: this much is waited for even with a tiny `maxDelay`. */
+    private const MIN_SERVER_WAIT_SECONDS = 5.0;
+
     public function __construct(
         private readonly RetryConfig $config,
         private readonly ?LoggerInterface $logger = null,
@@ -37,25 +41,37 @@ final class RetryHandler
      * @param callable(): T $fn
      * @param string $method HTTP method
      * @param bool $forceRetry Force retries even for non-idempotent methods
+     * @param bool $urgent The call must arrive before a lease ends: wait at most `maxDelay` whatever the
+     *                     server asks for, and never give up because of a long `Retry-After`
      * @return T
      */
-    public function execute(callable $fn, string $method = 'GET', bool $forceRetry = false): mixed
+    public function execute(callable $fn, string $method = 'GET', bool $forceRetry = false, bool $urgent = false): mixed
     {
         $attempt = 0;
-        $lastException = null;
+        // What the retry settings may wait altogether also bounds the waits the
+        // server asks for. Beyond it the caller gets the error, with its
+        // `retryAfter`, instead of a call that seems to hang.
+        $longestWait = max(self::MIN_SERVER_WAIT_SECONDS, $this->config->maxDelay * $this->config->maxRetries);
 
         while (true) {
             try {
                 return $fn();
             } catch (Throwable $e) {
-                $lastException = $e;
-
-                if (!$this->shouldRetry($e, $method, $attempt, $forceRetry)) {
+                if (!$this->shouldRetry($e, $method, $attempt, $forceRetry, $urgent)) {
                     throw $e;
                 }
 
+                // In full: an attempt before the time the server named is refused again.
                 $retryAfter = $this->getRetryAfter($e);
-                $delay = $this->config->calculateDelay($attempt, $retryAfter);
+                if ($urgent || $retryAfter === null || $retryAfter <= 0) {
+                    $delay = $this->config->calculateDelay($attempt, $retryAfter);
+                } else {
+                    $delay = $retryAfter;
+                    $longestWait -= $delay;
+                    if ($longestWait < 0) {
+                        throw $e;
+                    }
+                }
 
                 $this->logger?->warning('Request failed, retrying', [
                     'attempt' => $attempt + 1,
@@ -78,6 +94,7 @@ final class RetryHandler
         string $method,
         int $attempt,
         bool $forceRetry = false,
+        bool $urgent = false,
     ): bool {
         // Check max retries
         if (!$this->config->shouldRetry($attempt)) {
@@ -90,7 +107,7 @@ final class RetryHandler
         }
 
         // Check if error is retryable
-        return $this->isRetryableError($error);
+        return $this->isRetryableError($error, $urgent);
     }
 
     /**
@@ -103,8 +120,10 @@ final class RetryHandler
 
     /**
      * Check if an error is retryable.
+     *
+     * @param bool $urgent An acknowledgement: the API answered here when the job was claimed
      */
-    public function isRetryableError(Throwable $error): bool
+    public function isRetryableError(Throwable $error, bool $urgent = false): bool
     {
         // A plan limit does not clear by waiting; retrying only stalls the caller.
         if ($error instanceof RateLimitError && $error->isQuotaExceeded()) {
@@ -124,7 +143,7 @@ final class RetryHandler
         }
 
         // Network errors are retryable
-        if ($error instanceof \GuzzleHttp\Exception\ConnectException) {
+        if ($error instanceof \Psr\Http\Client\NetworkExceptionInterface) {
             return true;
         }
 
@@ -136,12 +155,19 @@ final class RetryHandler
 
         // Check status code for SpooledError
         if ($error instanceof SpooledError) {
-            return in_array($error->statusCode, self::RETRYABLE_STATUS_CODES, true);
+            // A proxy's 404 while the API restarts is an outage like its 502. A page
+            // with status 200 is one too, but only an acknowledgement is worth
+            // the wait: more often it means that baseUrl is wrong.
+            return in_array($error->statusCode, self::RETRYABLE_STATUS_CODES, true)
+                || ($error->isForeignAnswer()
+                    && ($urgent || $error->statusCode >= 300)
+                    && $error->isTemporary($urgent));
         }
 
         // Check for Guzzle HTTP errors
         if ($error instanceof \GuzzleHttp\Exception\RequestException) {
-            $response = $error->getResponse();
+            // Guzzle 8 has it only on the subclasses that carry a response.
+            $response = method_exists($error, 'getResponse') ? $error->getResponse() : null;
             if ($response !== null) {
                 return in_array($response->getStatusCode(), self::RETRYABLE_STATUS_CODES, true);
             }
@@ -158,12 +184,13 @@ final class RetryHandler
      */
     private function getRetryAfter(Throwable $error): ?float
     {
-        if ($error instanceof RateLimitError) {
+        if ($error instanceof RateLimitError || $error instanceof ServerError) {
             return $error->retryAfter;
         }
 
         if ($error instanceof \GuzzleHttp\Exception\RequestException) {
-            $response = $error->getResponse();
+            // Guzzle 8 has it only on the subclasses that carry a response.
+            $response = method_exists($error, 'getResponse') ? $error->getResponse() : null;
             if ($response !== null && $response->hasHeader('Retry-After')) {
                 $value = $response->getHeader('Retry-After')[0];
 

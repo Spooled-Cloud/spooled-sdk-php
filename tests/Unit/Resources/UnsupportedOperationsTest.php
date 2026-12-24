@@ -80,7 +80,7 @@ final class UnsupportedOperationsTest extends TestCase
      */
     #[Test]
     #[DataProvider('unsupportedMethods')]
-    public function it_is_marked_deprecated(string $class, string $method): void
+    public function it_is_marked_deprecated(string $class, string $method, array $arguments): void
     {
         $doc = (new ReflectionMethod($class, $method))->getDocComment();
 
@@ -91,7 +91,7 @@ final class UnsupportedOperationsTest extends TestCase
     #[Test]
     public function signature_helpers_that_do_work_are_untouched(): void
     {
-        $ingest = new WebhookIngestionResource($this->createMock(HttpClient::class));
+        $ingest = new WebhookIngestionResource($this->createStub(HttpClient::class));
 
         $signature = $ingest->generateGitHubSignature('{}', 'secret');
 

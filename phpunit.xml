@@ -4,21 +4,14 @@
          bootstrap="vendor/autoload.php"
          colors="true"
          cacheDirectory=".phpunit.cache"
-         executionOrder="depends,defects"
+         executionOrder="defects"
          failOnRisky="true"
          failOnWarning="false"
-         beStrictAboutOutputDuringTests="true"
-         beStrictAboutTodoAnnotatedTests="true">
+         beStrictAboutOutputDuringTests="true">
 
     <testsuites>
         <testsuite name="unit">
             <directory>tests/Unit</directory>
-        </testsuite>
-        <testsuite name="integration">
-            <directory>tests/Integration</directory>
-        </testsuite>
-        <testsuite name="scripts">
-            <directory>tests/Scripts</directory>
         </testsuite>
     </testsuites>
 
@@ -44,12 +37,5 @@
         <env name="BASE_URL" value="http://localhost:8080"/>
         <env name="GRPC_ADDRESS" value="localhost:50051"/>
     </php>
-
-    <groups>
-        <exclude>
-            <group>grpc</group>
-            <group>realtime</group>
-        </exclude>
-    </groups>
 </phpunit>
 

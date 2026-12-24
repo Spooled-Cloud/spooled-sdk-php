@@ -18,7 +18,7 @@ final class WebhookIngestionResourceTest extends TestCase
 
     protected function setUp(): void
     {
-        $httpClient = $this->createMock(HttpClient::class);
+        $httpClient = $this->createStub(HttpClient::class);
         $this->resource = new WebhookIngestionResource($httpClient);
     }
 
@@ -176,5 +176,33 @@ final class WebhookIngestionResourceTest extends TestCase
         $signedPayload = "{$timestamp}.{$payload}";
         $expectedHash = hash_hmac('sha256', $signedPayload, $secret);
         $this->assertSame($expectedHash, $parts['v1']);
+    }
+
+    #[Test]
+    public function a_stripe_signature_is_valid_while_the_secret_is_being_rolled(): void
+    {
+        $ingest = $this->resource;
+        [$t, $new] = explode(',', $ingest->generateStripeSignature('{}', 'new-secret'));
+        $old = explode(',', $ingest->generateStripeSignature('{}', 'old-secret'))[1];
+
+        foreach (["{$t},{$new},{$old}", "{$t},{$old},{$new}", "{$t}, {$old}, {$new},v0=x"] as $header) {
+            $this->assertTrue($ingest->validateStripeSignature('{}', $header, 'new-secret'), $header);
+            $this->assertTrue($ingest->validateStripeSignature('{}', $header, 'old-secret'), $header);
+            $this->assertFalse($ingest->validateStripeSignature('{}', $header, 'another'), $header);
+            $this->assertFalse($ingest->validateStripeSignature('{"a":1}', $header, 'new-secret'), $header);
+        }
+        foreach (['', $t, $new, "t=,{$new}", "t=now,{$new}", 't=1,v1=' . hash_hmac('sha256', '1.{}', 'new-secret')] as $header) {
+            $this->assertFalse($ingest->validateStripeSignature('{}', $header, 'new-secret'), $header);
+        }
+    }
+
+    #[Test]
+    public function an_empty_secret_never_validates(): void
+    {
+        $ingest = $this->resource;
+
+        $this->assertFalse($ingest->validateGitHubSignature('{}', $ingest->generateGitHubSignature('{}', ''), ''));
+        $this->assertFalse($ingest->validateStripeSignature('{}', $ingest->generateStripeSignature('{}', ''), ''));
+        $this->assertTrue($ingest->validateGitHubSignature('{}', $ingest->generateGitHubSignature('{}', 's'), 's'));
     }
 }

@@ -1,6 +1,6 @@
 # Configuration Guide
 
-This guide documents the configuration surface in Spooled PHP SDK 1.7.0.
+This guide documents the configuration surface in Spooled PHP SDK 1.8.0.
 
 ## Client Configuration
 
@@ -48,7 +48,9 @@ $client = new SpooledClient(new ClientOptions(
 ));
 ```
 
-The default `User-Agent` is `spooled-php/1.7.0`, derived from `Spooled\Version::VERSION`.
+The default `User-Agent` is `spooled-php/1.8.0`, derived from `Spooled\Version::VERSION`.
+
+`baseUrl` may have a path (`https://example.com/spooled`), with or without a slash at the end; the client adds `/api/v1` unless it is there. Redirects are not followed: an answer with a 3xx status is a `SpooledError` with `errorCode` `REDIRECT` that names the target. Set `baseUrl` to the final address of the API, with `https://`.
 
 ## Environment Variables
 
@@ -76,7 +78,7 @@ jittered = base + uniform(-1, 1) * base * jitter
 delay = min(max(jittered, 0), maxDelay)
 ```
 
-With the default `jitter: 0.1`, an unclamped 2-second base delay becomes 1.8–2.2 seconds. `Retry-After` takes precedence and is capped at `maxDelay` without random jitter. Network failures, timeouts, HTTP 408, HTTP 429, and HTTP 5xx responses are retryable. Non-idempotent POST requests are retried only when the request is safe to repeat: `jobs->create()` with an `idempotencyKey`, and the lease-fenced worker calls `jobs->complete()`, `fail()`, `heartbeat()` and `workers->heartbeat()`. A quota 429 (`errorCode` `QUOTA_EXCEEDED`, a plan limit) is never retried: waiting does not clear it.
+With the default `jitter: 0.1`, an unclamped 2-second base delay becomes 1.8–2.2 seconds. `Retry-After` (on a 429 or 503) takes precedence and is waited for in full, without jitter. All such waits of one call together may not exceed `maxDelay * maxRetries` (at least 5 seconds); beyond that the error is thrown at once, with the wait in its `retryAfter`. Network failures, timeouts, HTTP 408, HTTP 429, and HTTP 5xx responses are retryable. Non-idempotent POST requests are retried only when the request is safe to repeat: `jobs->create()` with an `idempotencyKey`, and the lease-fenced worker calls `jobs->complete()`, `fail()`, `heartbeat()` and `workers->heartbeat()`. A quota 429 (`errorCode` `QUOTA_EXCEEDED`, a plan limit) is never retried: waiting does not clear it.
 
 Disable retries explicitly when needed:
 
@@ -89,7 +91,9 @@ $options = new ClientOptions(
 
 ## Circuit Breaker
 
-The circuit breaker counts transient failures (HTTP 429, HTTP 5xx, network errors, and timeouts), not ordinary HTTP 4xx responses. A quota 429 (`QUOTA_EXCEEDED`) is the account hitting its plan limit, not a failing service, so it is not counted: enqueue quota errors cannot lock out `complete`/`fail`.
+The circuit breaker counts signs that the API is down: network errors, timeouts, HTTP 408 and HTTP 5xx. It does not count other HTTP 4xx responses, and no 429 either: a rate limit or a plan quota is the API at work.
+
+`jobs->complete()`, `jobs->fail()`, `jobs->heartbeat()` and `workers->heartbeat()` pass an open breaker and are not counted by it. They must arrive before the lease ends, or a finished job runs again. For the same reason they never wait longer than `maxDelay` for a `Retry-After`.
 
 ```php
 $options = new ClientOptions(

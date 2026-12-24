@@ -12,6 +12,7 @@ use Spooled\Types\WebhookDeliveryList;
 use Spooled\Types\WebhookEvent;
 use Spooled\Types\WebhookFormat;
 use Spooled\Types\WebhookList;
+use Spooled\Util\PathSegment;
 
 /**
  * Webhooks resource for managing outgoing webhooks.
@@ -20,6 +21,8 @@ final class WebhooksResource extends BaseResource
 {
     /**
      * List all webhooks.
+     *
+     * The API has no filters or paging here: `$params` change nothing.
      *
      * @param array<string, mixed> $params
      */
@@ -55,7 +58,7 @@ final class WebhooksResource extends BaseResource
     {
         $response = $this->httpClient->post('outgoing-webhooks', $params);
 
-        return Webhook::fromArray($response);
+        return Webhook::fromArray(self::requireOne($response, 'id'));
     }
 
     /**
@@ -63,9 +66,9 @@ final class WebhooksResource extends BaseResource
      */
     public function get(string $webhookId): Webhook
     {
-        $response = $this->httpClient->get("outgoing-webhooks/{$webhookId}");
+        $response = $this->httpClient->get('outgoing-webhooks/' . PathSegment::id($webhookId, 'webhook id'));
 
-        return Webhook::fromArray($response);
+        return Webhook::fromArray(self::requireOne($response, 'id'));
     }
 
     /**
@@ -96,9 +99,9 @@ final class WebhooksResource extends BaseResource
      */
     public function update(string $webhookId, array $params): Webhook
     {
-        $response = $this->httpClient->put("outgoing-webhooks/{$webhookId}", $params);
+        $response = $this->httpClient->put('outgoing-webhooks/' . PathSegment::id($webhookId, 'webhook id'), $params);
 
-        return Webhook::fromArray($response);
+        return Webhook::fromArray(self::requireOne($response, 'id'));
     }
 
     /**
@@ -106,7 +109,7 @@ final class WebhooksResource extends BaseResource
      */
     public function delete(string $webhookId): SuccessResponse
     {
-        $response = $this->httpClient->delete("outgoing-webhooks/{$webhookId}");
+        $response = $this->deleteRow('outgoing-webhooks/' . PathSegment::id($webhookId, 'webhook id'));
 
         return SuccessResponse::fromArray($response);
     }
@@ -119,7 +122,7 @@ final class WebhooksResource extends BaseResource
      */
     public function test(string $webhookId): TestWebhookResponse
     {
-        $response = $this->httpClient->post("outgoing-webhooks/{$webhookId}/test");
+        $response = $this->httpClient->post('outgoing-webhooks/' . PathSegment::id($webhookId, 'webhook id') . '/test');
 
         return TestWebhookResponse::fromArray($response);
     }
@@ -130,13 +133,14 @@ final class WebhooksResource extends BaseResource
      * Delivery history is retained, not permanent: rows are removed once they
      * pass the plan's history retention window (free 1 day, starter 7, pro 30,
      * enterprise 90), and only the newest 100 deliveries per webhook are
-     * readable. Copy anything you need to keep into your own store.
+     * readable. Copy anything you need to keep into your own store. The API takes
+     * no paging here: `$params` change nothing.
      *
      * @param array<string, mixed> $params
      */
     public function getDeliveries(string $webhookId, array $params = []): WebhookDeliveryList
     {
-        $response = $this->httpClient->get("outgoing-webhooks/{$webhookId}/deliveries", $params);
+        $response = $this->httpClient->get('outgoing-webhooks/' . PathSegment::id($webhookId, 'webhook id') . '/deliveries', $params);
 
         return WebhookDeliveryList::fromArray($response);
     }
@@ -152,7 +156,7 @@ final class WebhooksResource extends BaseResource
      */
     public function retryDelivery(string $webhookId, string $deliveryId): RetryDeliveryResponse
     {
-        $response = $this->httpClient->post("outgoing-webhooks/{$webhookId}/retry/{$deliveryId}");
+        $response = $this->httpClient->post('outgoing-webhooks/' . PathSegment::id($webhookId, 'webhook id') . '/retry/' . PathSegment::id($deliveryId, 'delivery id'));
 
         return RetryDeliveryResponse::fromArray($response);
     }

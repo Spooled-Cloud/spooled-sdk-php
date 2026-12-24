@@ -4,9 +4,13 @@ declare(strict_types=1);
 
 namespace Spooled\Resources;
 
+use Spooled\Errors\KeyRotationError;
+use Spooled\Errors\SpooledError;
 use Spooled\Types\ApiKey;
 use Spooled\Types\ApiKeyList;
 use Spooled\Types\SuccessResponse;
+use Spooled\Util\ListQuery;
+use Spooled\Util\PathSegment;
 
 /**
  * API Keys resource for managing API keys.
@@ -14,15 +18,21 @@ use Spooled\Types\SuccessResponse;
 final class ApiKeysResource extends BaseResource
 {
     /**
-     * List all API keys.
+     * List API keys, newest first: a page of at most 100.
      *
-     * @param array<string, mixed> $params
+     * `$result->hasMore` says whether another page follows (`offset`).
+     *
+     * @param array<string, mixed> $params {limit?, offset?}
      */
     public function list(array $params = []): ApiKeyList
     {
         $response = $this->httpClient->get('api-keys', $params);
 
-        return ApiKeyList::fromArray($response);
+        return ApiKeyList::fromArray(
+            $response,
+            isset($params['limit']) ? (int) $params['limit'] : null,
+            ListQuery::hasMore($this->httpClient->getLastResponseHeader('X-Has-More')),
+        );
     }
 
     /**
@@ -34,7 +44,7 @@ final class ApiKeysResource extends BaseResource
     {
         $response = $this->httpClient->post('api-keys', $params);
 
-        return ApiKey::fromArray($response);
+        return ApiKey::fromArray(self::requireOne($response, 'id'));
     }
 
     /**
@@ -42,9 +52,9 @@ final class ApiKeysResource extends BaseResource
      */
     public function get(string $keyId): ApiKey
     {
-        $response = $this->httpClient->get("api-keys/{$keyId}");
+        $response = $this->httpClient->get('api-keys/' . PathSegment::id($keyId, 'API key id'));
 
-        return ApiKey::fromArray($response);
+        return ApiKey::fromArray(self::requireOne($response, 'id'));
     }
 
     /**
@@ -54,9 +64,9 @@ final class ApiKeysResource extends BaseResource
      */
     public function update(string $keyId, array $params): ApiKey
     {
-        $response = $this->httpClient->put("api-keys/{$keyId}", $params);
+        $response = $this->httpClient->put('api-keys/' . PathSegment::id($keyId, 'API key id'), $params);
 
-        return ApiKey::fromArray($response);
+        return ApiKey::fromArray(self::requireOne($response, 'id'));
     }
 
     /**
@@ -64,7 +74,7 @@ final class ApiKeysResource extends BaseResource
      */
     public function delete(string $keyId): SuccessResponse
     {
-        $response = $this->httpClient->delete("api-keys/{$keyId}");
+        $response = $this->deleteRow('api-keys/' . PathSegment::id($keyId, 'API key id'));
 
         return SuccessResponse::fromArray($response);
     }
@@ -83,10 +93,15 @@ final class ApiKeysResource extends BaseResource
      * There is no POST /api-keys/{id}/regenerate. Create a replacement with
      * the same name/queues/rate limit/expiry, then delete the old row so the
      * raw key is shown once (create's `key` field).
+     *
+     * When the old key cannot be deleted, both are active and the new one is in
+     * the error.
+     *
+     * @throws KeyRotationError when the new key exists but the old one could not be deleted
      */
     public function regenerate(string $keyId): ApiKey
     {
-        $existing = $this->httpClient->get("api-keys/{$keyId}");
+        $existing = $this->httpClient->get('api-keys/' . PathSegment::id($keyId, 'API key id'));
         $body = [
             'name' => (string) ($existing['name'] ?? ''),
         ];
@@ -102,9 +117,14 @@ final class ApiKeysResource extends BaseResource
             $body['expiresAt'] = $expiresAt;
         }
 
-        $created = $this->httpClient->post('api-keys', $body);
-        $this->httpClient->delete("api-keys/{$keyId}");
+        $created = ApiKey::fromArray(self::requireOne($this->httpClient->post('api-keys', $body), 'id'));
 
-        return ApiKey::fromArray($created);
+        try {
+            $this->deleteRow('api-keys/' . PathSegment::id($keyId, 'API key id'));
+        } catch (SpooledError $e) {
+            throw new KeyRotationError($created, $e);
+        }
+
+        return $created;
     }
 }

@@ -27,22 +27,21 @@
     },
     "require": {
         "php": "^8.2",
-        "google/protobuf": "^4.33.6",
+        "google/protobuf": "^4.33.6 || ^5.34",
         "grpc/grpc": "^1.74",
-        "guzzlehttp/guzzle": "^7.12.1",
+        "guzzlehttp/guzzle": "^7.19.1 || ^8.8.1",
         "nyholm/psr7": "^1.8",
-        "psr/http-client": "^1.0",
         "psr/http-message": "^2.0",
         "psr/log": "^3.0"
     },
     "require-dev": {
-        "phpunit/phpunit": "^10.5.62",
-        "phpstan/phpstan": "^1.10",
-        "friendsofphp/php-cs-fixer": "^3.49",
-        "mockery/mockery": "^1.6"
+        "phpunit/phpunit": "^11.5.58 || ^12.5.50 || ^13.5.5",
+        "phpstan/phpstan": "^2.4.1",
+        "friendsofphp/php-cs-fixer": "^3.95.33",
+        "mockery/mockery": "^1.6.15"
     },
     "conflict": {
-        "guzzlehttp/psr7": "<2.10.2",
+        "guzzlehttp/psr7": "<2.13.4",
         "symfony/process": ">=8.0,<8.0.5 || >=7.4,<7.4.5 || >=7.3,<7.3.11 || >=6.4,<6.4.33 || <5.4.51"
     },
     "suggest": {
@@ -70,8 +69,6 @@
     "scripts": {
         "test": "phpunit --testsuite=unit --no-coverage",
         "test:unit": "phpunit --testsuite=unit --no-coverage",
-        "test:integration": "phpunit --testsuite=integration --no-coverage",
-        "test:scripts": "phpunit --testsuite=scripts --no-coverage",
         "test:coverage": "phpunit --testsuite=unit --coverage-html coverage --coverage-text",
         "test:all": "phpunit --no-coverage",
         "analyse": "phpstan analyse --memory-limit=1G",
@@ -89,15 +86,13 @@
     "scripts-descriptions": {
         "test": "Run unit tests",
         "test:unit": "Run unit tests",
-        "test:integration": "Run integration tests (requires API_KEY and BASE_URL)",
-        "test:scripts": "Run script parity tests",
         "test:coverage": "Run unit tests with code coverage",
         "test:all": "Run all test suites",
         "analyse": "Run PHPStan static analysis",
         "format": "Fix code style issues",
         "format:check": "Check code style without fixing",
-        "scripts:test-local": "Run local test script (parity with Node/Python)",
-        "scripts:test-production": "Run production test script",
+        "scripts:test-local": "Run the end-to-end script against a local server (API_KEY, BASE_URL)",
+        "scripts:test-production": "Run it against the server named in BASE_URL, without side effects",
         "scripts:verify-production": "Interactive production verification",
         "ci": "Run all CI checks"
     },

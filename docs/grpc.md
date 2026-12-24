@@ -32,8 +32,15 @@ $client = new SpooledClient(new ClientOptions(
 ));
 
 $grpc = $client->grpc();
-$grpc->waitForReady(new DateTime('+5 seconds'));
+$grpc->waitForReady(new DateTime('+5 seconds')); // optional: throws when there is no connection by then
 ```
+
+`grpcAddress` defaults to Spooled Cloud only when `baseUrl` is Spooled Cloud too. For
+your own server set it, or `grpc()` throws: the key of your server would otherwise be
+sent to the hosted service. TLS is used. On localhost the client first asks the server
+whether it speaks TLS and connects without it if not; pass `GrpcOptions` to decide
+yourself.
+`ClientOptions::$requestTimeout` is the deadline of each call, but at least 5 seconds.
 
 Standalone:
 
@@ -49,7 +56,9 @@ $grpc = new SpooledGrpcClient(new GrpcOptions(
 ));
 ```
 
-Use `secure: true` for Spooled Cloud. Local development may use `secure: false` with `localhost:50051`.
+Use `secure: true` for Spooled Cloud. Local development may use `secure: false` with `localhost:50051`; for any other address the API key would travel in clear text. `timeout` is the deadline of each call in seconds (default 30, `0` for none).
+
+Passing options to `$client->grpc($options)` overrides `ClientOptions`; options that differ from the current ones replace the client.
 
 ## Enqueue and Read Jobs
 
@@ -60,6 +69,8 @@ $result = $grpc->queue->enqueue([
     'priority' => 5,
     'maxRetries' => 3,
     'idempotencyKey' => 'email-order-123',
+    'tags' => ['env' => 'prod'],                       // text values only
+    'scheduledAt' => new DateTimeImmutable('+1 hour'), // optional
 ]);
 
 echo $result['jobId'];
@@ -68,13 +79,18 @@ $lookup = $grpc->queue->getJob($result['jobId']);
 $stats = $grpc->queue->getStats(['queueName' => 'emails']);
 ```
 
+`$lookup['job']` is null for an unknown id. Otherwise it holds the fields of the job
+(`payload`, `result`, `lastError`, `leaseExpiresAt`, ...); times are RFC 3339 strings and
+`status` is the number from `Spooled\V1\JobStatus`. The statistics are `pending`,
+`scheduled`, `processing`, `completed`, `failed`, `deadLettered`, `total` and `maxAgeMs`.
+
 ### Payloads travel as `google.protobuf.Struct`
 
 gRPC carries `payload` and `result` as `google.protobuf.Struct`, which is a JSON
 object. So over gRPC:
 
-- a payload or result must be a JSON object: a list or a scalar does not arrive
-  as sent (the server sees an empty or re-keyed object);
+- a payload or result must be a JSON object: for a list or a scalar the SDK throws an
+  `InvalidArgumentException`;
 - integers beyond 2^53 lose precision (Struct numbers are doubles).
 
 REST (`$client->jobs->create()`, `jobs->complete()`) keeps any JSON value and
@@ -174,6 +190,9 @@ $response = $grpc->workers->heartbeat([
     'status' => 'healthy',
 ]);
 
+if (!$response['acknowledged']) {
+    // The server does not know this worker (any more): register again.
+}
 if ($response['shouldDrain']) {
     // Stop claiming new jobs and finish current work.
 }

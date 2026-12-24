@@ -23,7 +23,7 @@ final class SchedulesResourceTest extends TestCase
      */
     private function makeResource(array $response, ?array &$captured): SchedulesResource
     {
-        $httpClient = $this->createMock(HttpClient::class);
+        $httpClient = $this->createStub(HttpClient::class);
         $httpClient->method('post')->willReturnCallback(
             function (...$args) use (&$captured, $response): array {
                 $captured = $args[1] ?? null;
@@ -255,7 +255,7 @@ final class SchedulesResourceTest extends TestCase
     #[Test]
     public function history_parses_a_bare_top_level_array(): void
     {
-        $httpClient = $this->createMock(HttpClient::class);
+        $httpClient = $this->createStub(HttpClient::class);
         $httpClient->method('get')->willReturn([
             [
                 'id' => 'run_1',

@@ -72,7 +72,6 @@ use Spooled\Worker\JobContext;
 
 $worker = new SpooledWorker($client, new WorkerConfig(
     queueName: 'my-queue',
-    concurrency: 5,
 ));
 
 // Define job handler
@@ -198,7 +197,6 @@ $result = $client->jobs->create([
     'scheduledFor' => '2024-01-15T10:00:00Z',
     'idempotencyKey' => 'unique-key',
     'tags' => ['important', 'order'],
-    'metadata' => ['source' => 'api'],
 ]);
 ```
 
@@ -206,10 +204,11 @@ $result = $client->jobs->create([
 
 ```php
 $result = $client->jobs->bulkEnqueue([
+    'queue' => 'my-queue',
     'jobs' => [
-        ['queue' => 'my-queue', 'payload' => ['item' => 1]],
-        ['queue' => 'my-queue', 'payload' => ['item' => 2]],
-        ['queue' => 'my-queue', 'payload' => ['item' => 3]],
+        ['payload' => ['item' => 1]],
+        ['payload' => ['item' => 2]],
+        ['payload' => ['item' => 3]],
     ],
 ]);
 

@@ -57,6 +57,23 @@ final class ListQuery
     }
 
     /**
+     * The filters of a job list: the documented `queue` under the API's name, and
+     * the rest as in {@see self::normalize()}.
+     *
+     * @param array<string, mixed> $params
+     * @return array<string, mixed>
+     */
+    public static function jobFilters(array $params): array
+    {
+        if (isset($params['queue']) && !isset($params['queueName'])) {
+            $params['queueName'] = $params['queue'];
+        }
+        unset($params['queue']);
+
+        return self::normalize($params);
+    }
+
+    /**
      * An RFC 3339 UTC timestamp with microseconds, e.g. `2026-10-12T08:00:00.000000Z`.
      */
     public static function rfc3339(DateTimeInterface $time): string

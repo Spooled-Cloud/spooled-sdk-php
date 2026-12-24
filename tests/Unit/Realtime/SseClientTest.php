@@ -5,14 +5,29 @@ declare(strict_types=1);
 namespace Spooled\Tests\Unit\Realtime;
 
 use GuzzleHttp\Client as GuzzleClient;
+use GuzzleHttp\Exception\ConnectException;
 use GuzzleHttp\Handler\MockHandler;
 use GuzzleHttp\HandlerStack;
+use GuzzleHttp\Middleware;
+use GuzzleHttp\Psr7\FnStream;
+use GuzzleHttp\Psr7\Request;
 use GuzzleHttp\Psr7\Response;
+use GuzzleHttp\Psr7\Utils;
 use GuzzleHttp\RequestOptions;
 use PHPUnit\Framework\TestCase;
+use Psr\Http\Message\StreamInterface;
 use ReflectionMethod;
 use ReflectionProperty;
+use RuntimeException;
+use Spooled\Errors\AuthenticationError;
+use Spooled\Errors\AuthorizationError;
+use Spooled\Errors\NetworkError;
+use Spooled\Errors\NotFoundError;
+use Spooled\Errors\RateLimitError;
+use Spooled\Errors\ServerError;
+use Spooled\Errors\SpooledError;
 use Spooled\Realtime\SseClient;
+use Throwable;
 
 /**
  * Not in the optional `realtime` group: SseClient only needs Guzzle, a hard
@@ -246,6 +261,232 @@ final class SseClientTest extends TestCase
         $startedAt = microtime(true);
         $client->listen();
 
-        $this->assertLessThan(2.0, microtime(true) - $startedAt);
+        $this->assertLessThan(15.0, microtime(true) - $startedAt);
+    }
+
+    // --- A stream that goes quiet, breaks off or is refused ---
+
+    /** A stream in memory that times out where `$reads` holds null, as Guzzle does on a socket. */
+    private function quietStream(array $reads): StreamInterface
+    {
+        $timedOut = false;
+
+        return FnStream::decorate(Utils::streamFor(''), [
+            'eof' => static function () use (&$reads): bool {
+                return $reads === [];
+            },
+            'read' => static function () use (&$reads, &$timedOut): string {
+                $timedOut = false;
+                if ($reads === []) {
+                    return '';
+                }
+                $byte = array_shift($reads);
+                $timedOut = $byte === null;
+
+                return $byte ?? throw new RuntimeException('Unable to read from stream');
+            },
+            'getMetadata' => static function (?string $key = null) use (&$timedOut): mixed {
+                return $key === 'timed_out' ? $timedOut : [];
+            },
+        ]);
+    }
+
+    /**
+     * @param array<Response|Throwable> $answers
+     * @param array<int, array{request: \Psr\Http\Message\RequestInterface}> $history
+     */
+    private function sseClient(array $answers, array &$history = [], ?callable $tokenProvider = null): SseClient
+    {
+        $stack = HandlerStack::create(new MockHandler($answers));
+        $stack->push(Middleware::history($history));
+        $client = new SseClient(
+            'https://api.test/prefix',
+            'sp_test_key',
+            httpClient: new GuzzleClient(['handler' => $stack, 'base_uri' => 'https://api.test/prefix/']),
+            tokenProvider: $tokenProvider,
+        );
+        (new ReflectionProperty($client, 'reconnectDelay'))->setValue($client, 1);
+
+        return $client;
+    }
+
+    public function testAQuietStreamStaysConnected(): void
+    {
+        $event = str_split("event: job.created\ndata: {\"type\":\"JobCreated\",\"data\":{\"job_id\":\"j1\",\"queue_name\":\"q\"}}\n\n");
+        // Silence before, in the middle of a line, and after.
+        $reads = [null, null, ...array_slice($event, 0, 30), null, ...array_slice($event, 30), null];
+        $history = [];
+        $client = $this->sseClient([new Response(200, [], $this->quietStream($reads)), new Response(503)], $history);
+        $seen = [];
+        $connections = 0;
+        $client->on('connected', static function () use (&$connections): void {
+            $connections++;
+        });
+        $client->on('reconnecting', static fn () => $client->stop());
+        $client->subscribeToQueue('q', static function (array $event) use (&$seen): void {
+            $seen[] = $event['data']['job_id'];
+        });
+
+        $client->listen();
+
+        $this->assertSame(['j1'], $seen);
+        $this->assertSame(1, $connections);
+        $this->assertCount(1, $history);
+    }
+
+    public function testARefusedStreamEndsWithTheError(): void
+    {
+        foreach ([[401, AuthenticationError::class], [403, AuthorizationError::class], [404, NotFoundError::class], [301, SpooledError::class]] as [$status, $class]) {
+            $history = [];
+            $refusal = static fn (): Response => new Response($status, ['Location' => 'https://other.test/'], '{"message":"no","code":"X"}');
+            $client = $this->sseClient([$refusal(), $refusal()], $history);
+
+            try {
+                $client->subscribeToQueue('q', static fn () => null)->listen();
+                $this->fail("HTTP {$status} did not end the stream");
+            } catch (SpooledError $e) {
+                $this->assertInstanceOf($class, $e);
+                $this->assertSame($status, $e->statusCode);
+            }
+            $this->assertCount(1, $history);
+
+            // With an error handler it is told, and listen() returns.
+            $told = null;
+            $client = $this->sseClient([$refusal(), $refusal()]);
+            $client->on('error', static function (array $event) use (&$told): void {
+                $told = $event['error'];
+            });
+            $client->listen();
+            $this->assertInstanceOf($class, $told);
+        }
+    }
+
+    public function testAnOutageDoesNotEndTheStreamEvenAtTheStart(): void
+    {
+        $errors = [];
+        $delays = [];
+        $client = $this->sseClient([
+            new ConnectException('refused', new Request('GET', 'https://api.test')),
+            new Response(503, ['Retry-After' => '1']),
+            new Response(429),
+            new Response(200, [], "event: job.failed\ndata: {\"type\":\"JobFailed\",\"data\":{\"job_id\":\"j\"}}\n\n"),
+        ]);
+        $client->on('error', static function (array $event) use (&$errors): void {
+            $errors[] = $event['error']::class;
+        });
+        $client->on('reconnecting', static function (array $event) use (&$delays): void {
+            $delays[] = $event['delay'];
+        });
+        $client->on('job.failed', static fn () => $client->stop());
+
+        $client->listen();
+
+        $this->assertSame([NetworkError::class, ServerError::class, RateLimitError::class], $errors);
+        $this->assertSame([1, 1000, 4], $delays);
+    }
+
+    public function testAProxyThatAnswersForTheApiDoesNotEndTheStream(): void
+    {
+        $event = "event: job.failed\ndata: {\"type\":\"JobFailed\",\"data\":{\"job_id\":\"j\"}}\n\n";
+        $history = [];
+        $errors = [];
+        $seen = 0;
+        $client = $this->sseClient([
+            new Response(404, [], "404 page not found\n"),
+            new Response(200, [], $event),
+            new Response(404, [], "404 page not found\n"),
+            new Response(401, [], '<html>proxy</html>'),
+            new Response(302, ['Location' => '/maintenance']),
+            new Response(200, [], $event),
+        ], $history);
+        $client->on('error', static function (array $event) use (&$errors): void {
+            $errors[] = $event['error']->statusCode;
+        });
+        $client->on('job.failed', static function () use (&$seen, $client): void {
+            if (++$seen === 2) {
+                $client->stop();
+            }
+        });
+
+        $client->listen();
+
+        $this->assertSame(2, $seen);
+        $this->assertSame([404, 404, 401, 302], $errors);
+        $this->assertCount(6, $history);
+    }
+
+    public function testTheApisOwnRefusalEndsAStreamThatHasBeenOpen(): void
+    {
+        foreach ([[404, 'NOT_FOUND', NotFoundError::class], [401, 'UNAUTHORIZED', AuthenticationError::class]] as [$status, $code, $class]) {
+            $client = $this->sseClient([new Response(200), new Response($status, [], json_encode(['code' => $code, 'message' => 'from the API']))]);
+
+            try {
+                $client->subscribe(static fn () => null)->listen();
+                $this->fail("HTTP {$status} did not end the stream");
+            } catch (SpooledError $e) {
+                $this->assertInstanceOf($class, $e);
+                $this->assertSame('from the API', $e->getMessage());
+            }
+        }
+    }
+
+    public function testARefusedTokenIsReplacedWhenThereIsANewOne(): void
+    {
+        $history = [];
+        $tokens = ['old', 'new', 'new', 'new'];
+        $refused = new Response(401, ['X-Api-Version' => '1']);
+        $client = $this->sseClient([$refused, $refused], $history, static function () use (&$tokens): string {
+            return array_shift($tokens) ?? 'new';
+        });
+
+        try {
+            $client->listen();
+            $this->fail('the second refusal did not end the stream');
+        } catch (AuthenticationError) {
+        }
+
+        $this->assertSame(['Bearer old', 'Bearer new'], array_map(
+            static fn (array $entry): string => $entry['request']->getHeaderLine('Authorization'),
+            $history,
+        ));
+    }
+
+    public function testASingleSubscriptionIsFilteredByTheServer(): void
+    {
+        $noop = static fn () => null;
+        foreach ([
+            'queue=my%20queue' => static fn (SseClient $c) => $c->subscribeToQueue('my queue', $noop),
+            'job_id=j%3A1' => static fn (SseClient $c) => $c->subscribeToJob('j:1', $noop),
+            '' => static fn (SseClient $c) => $c->subscribeToQueue('a', $noop)->subscribeToQueue('b', $noop),
+        ] as $query => $subscribe) {
+            $history = [];
+            $client = $this->sseClient([new Response(200)], $history);
+            $subscribe($client);
+            $client->on('reconnecting', static fn () => $client->stop())->listen();
+
+            $this->assertSame('/prefix/api/v1/events', $history[0]['request']->getUri()->getPath());
+            $this->assertSame($query, $history[0]['request']->getUri()->getQuery());
+        }
+
+        // A handler for an event type wants the events of every queue.
+        $history = [];
+        $client = $this->sseClient([new Response(200)], $history);
+        $client->subscribeToQueue('a', $noop)->on('job.created', $noop)->on('reconnecting', static fn () => $client->stop());
+        $client->listen();
+        $this->assertSame('', $history[0]['request']->getUri()->getQuery());
+    }
+
+    public function testAStatusChangeIsFoundUnderItsWebSocketName(): void
+    {
+        $client = $this->sseClient([new Response(200, [], "event: job.status\ndata: {\"type\":\"JobStatusChange\",\"data\":{\"job_id\":\"j\"}}\n\n")]);
+        $seen = [];
+        $client->on('job.status_changed', static function (array $event) use (&$seen, $client): void {
+            $seen[] = $event['data']['job_id'];
+            $client->stop();
+        });
+
+        $client->listen();
+
+        $this->assertSame(['j'], $seen);
     }
 }

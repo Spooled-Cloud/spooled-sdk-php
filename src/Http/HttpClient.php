@@ -4,12 +4,17 @@ declare(strict_types=1);
 
 namespace Spooled\Http;
 
+use DateTimeInterface;
 use GuzzleHttp\Client as GuzzleClient;
 use GuzzleHttp\Exception\ConnectException;
-use GuzzleHttp\Exception\RequestException;
+use GuzzleHttp\Exception\ConnectTimeoutException;
+use GuzzleHttp\Exception\NetworkTimeoutException;
+use GuzzleHttp\Exception\ResponseTimeoutException;
+use GuzzleHttp\Exception\TransferException;
 use GuzzleHttp\RequestOptions;
 use InvalidArgumentException;
 use JsonException;
+use Psr\Http\Client\NetworkExceptionInterface;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 use Spooled\Config\ClientOptions;
@@ -17,8 +22,10 @@ use Spooled\Errors\NetworkError;
 use Spooled\Errors\SpooledError;
 use Spooled\Errors\TimeoutError;
 use Spooled\Types\RateLimitInfo;
+use Spooled\Util\BaseUrl;
 use Spooled\Util\Casing;
 use Spooled\Util\CircuitBreaker;
+use Spooled\Util\ListQuery;
 use Spooled\Util\RetryHandler;
 use stdClass;
 use Throwable;
@@ -28,6 +35,26 @@ use Throwable;
  */
 class HttpClient
 {
+    /**
+     * Calls that keep a worker's jobs and its registration alive. They pass an
+     * open circuit breaker: each is fenced by the lease and must arrive before
+     * the lease ends, and an open breaker used to throw away the result of a
+     * finished job, which then ran a second time.
+     */
+    private const LEASE_CALLS = '~^(?:jobs/[^/]+/(?:complete|fail|heartbeat)|workers/[^/]+/heartbeat)$~';
+
+    /**
+     * A worker sends it all the time, so it goes over the open connection. If cURL
+     * repeats it, the jobs of the first claim come back when their lease ends, as
+     * after any claim whose answer is lost.
+     */
+    private const CLAIM = 'jobs/claim';
+
+    /** cURL errors raised before the request was sent: proxy, DNS, connect, TLS handshake. */
+    private const NOT_SENT = [5, 6, 7, 35];
+
+    private const CURL_TIMED_OUT = 28;
+
     private readonly GuzzleClient $guzzle;
 
     private readonly CircuitBreaker $circuitBreaker;
@@ -51,16 +78,27 @@ class HttpClient
     /** Rate-limit headers of the most recent response that carried them. */
     private ?RateLimitInfo $lastRateLimit = null;
 
+    /** Some attempt of the most recent request got no answer that settles it. */
+    private bool $answerLost = false;
+
+    /**
+     * @param callable|null $handler Guzzle handler to send requests with (tests, custom transports)
+     */
     public function __construct(
         private readonly ClientOptions $options,
         ?LoggerInterface $logger = null,
+        ?callable $handler = null,
     ) {
         $this->logger = $logger ?? new NullLogger();
         $this->accessToken = $options->accessToken;
         $this->refreshToken = $options->refreshToken;
 
-        $this->guzzle = new GuzzleClient([
-            'base_uri' => $options->baseUrl,
+        $this->guzzle = new GuzzleClient(array_filter(['handler' => $handler]) + [
+            // With the slash, a path in the base URL (a reverse proxy prefix) is kept.
+            'base_uri' => $this->baseUri(),
+            // A redirect would carry X-Admin-Key and other custom headers to the
+            // new host, and turn a POST into a GET that seems to succeed.
+            RequestOptions::ALLOW_REDIRECTS => false,
             RequestOptions::CONNECT_TIMEOUT => $options->connectTimeout,
             RequestOptions::TIMEOUT => $options->requestTimeout,
             RequestOptions::HTTP_ERRORS => false,
@@ -180,49 +218,11 @@ class HttpClient
         $url = $this->buildUrl($path, $skipApiPrefix);
         $allHeaders = $this->buildHeaders($headers);
 
-        return $this->circuitBreaker->execute(function () use ($url, $allHeaders): string {
-            return $this->retryHandler->execute(function () use ($url, $allHeaders): string {
-                try {
-                    $options = [
-                        RequestOptions::HEADERS => $allHeaders,
-                    ];
-
-                    $this->lastResponseHeaders = [];
-                    $response = $this->guzzle->request('GET', $url, $options);
-
-                    $statusCode = $response->getStatusCode();
-                    $body = (string) $response->getBody();
-                    $responseHeaders = $this->flattenHeaders($response->getHeaders());
-                    $this->recordResponse($responseHeaders);
-
-                    if ($statusCode >= 400) {
-                        throw SpooledError::fromResponse($statusCode, $body, $responseHeaders);
-                    }
-
-                    return $body;
-                } catch (ConnectException $e) {
-                    if (str_contains($e->getMessage(), 'timed out')) {
-                        throw new TimeoutError(
-                            'Request timed out: ' . $e->getMessage(),
-                            $this->options->requestTimeout,
-                            $e,
-                        );
-                    }
-
-                    throw new NetworkError('Connection failed: ' . $e->getMessage(), $e);
-                } catch (RequestException $e) {
-                    if (str_contains($e->getMessage(), 'timed out')) {
-                        throw new TimeoutError(
-                            'Request timed out: ' . $e->getMessage(),
-                            $this->options->requestTimeout,
-                            $e,
-                        );
-                    }
-
-                    throw new NetworkError('Request failed: ' . $e->getMessage(), $e);
-                }
-            }, 'GET');
-        });
+        return $this->circuitBreaker->execute(
+            fn (): string => $this->retryHandler->execute(
+                fn (): string => $this->exchange('GET', $url, [RequestOptions::HEADERS => $allHeaders])[1],
+            ),
+        );
     }
 
     /**
@@ -286,6 +286,54 @@ class HttpClient
     }
 
     /**
+     * Whether an attempt of the most recent request may have been carried out
+     * although its answer never arrived (a dropped connection, a timeout, a
+     * 5xx). A later attempt is then refused because of the first one: a
+     * completed job is "already completed", a deleted row is not found.
+     *
+     * @internal
+     */
+    public function wasAnswerLost(): bool
+    {
+        return $this->answerLost;
+    }
+
+    /**
+     * Raise now what sending this body would raise. For a call that takes several
+     * requests, of which none may leave when a later one cannot.
+     *
+     * @internal
+     * @param array<string, mixed> $body
+     * @throws InvalidArgumentException when the body cannot be encoded
+     */
+    public function checkBody(array $body): void
+    {
+        $this->encodeBody($body);
+    }
+
+    /**
+     * Tell the developer about arguments the API has no field for. It ignores
+     * them, and an exception would break an application that works today: they go
+     * to the client's logger and to PHP's deprecation handling, which frameworks
+     * log and never show to users.
+     *
+     * @internal
+     * @param array<array-key, mixed> $params
+     * @param array<string, string> $unsupported Name => what to do instead
+     */
+    public function warnIgnored(string $call, array $params, array $unsupported): void
+    {
+        foreach ($unsupported as $name => $instead) {
+            if (!isset($params[$name]) && !isset($params[Casing::toSnakeCase($name)])) {
+                continue;
+            }
+            $message = "{$call}: '{$name}' has no effect. {$instead}";
+            $this->logger->warning($message);
+            @trigger_error('spooled-cloud/spooled: ' . $message, E_USER_DEPRECATED);
+        }
+    }
+
+    /**
      * Get the circuit breaker instance.
      */
     public function getCircuitBreaker(): CircuitBreaker
@@ -317,118 +365,174 @@ class HttpClient
         // unencodable body (invalid UTF-8, NaN, recursion) is a caller error;
         // letting Guzzle encode it inside the retried callable surfaced it as a
         // NetworkError("Unexpected error") that looked like a transport failure.
-        $encodedBody = null;
+        $options = [RequestOptions::HEADERS => $allHeaders];
         if ($body !== null) {
-            $encodedBody = $this->encodeBody(Casing::keysToSnakeCase($body));
+            $options[RequestOptions::BODY] = $this->encodeBody($body);
         }
-
-        // Convert query keys to snake_case
         if ($query !== []) {
-            $query = Casing::keysToSnakeCase($query);
+            $options[RequestOptions::QUERY] = Casing::keysToSnakeCase(self::datesToText($query));
         }
 
-        return $this->circuitBreaker->execute(function () use ($method, $url, $encodedBody, $query, $allHeaders, $forceRetry): array {
-            return $this->retryHandler->execute(function () use ($method, $url, $encodedBody, $query, $allHeaders): array {
-                return $this->executeRequest($method, $url, $encodedBody, $query, $allHeaders);
-            }, $method, $forceRetry);
-        });
+        if (!$forceRetry
+            && !$this->retryHandler->isIdempotentMethod($method)
+            && ltrim($path, '/') !== self::CLAIM
+            && defined('CURLOPT_FRESH_CONNECT')) {
+            // cURL repeats a request by itself when a kept-alive connection breaks
+            // before the answer, and has no switch for that. It does so only on a
+            // connection it has used before. The new one replaces the old one, or
+            // each call would leave another open connection behind.
+            $options['curl'] = [CURLOPT_FRESH_CONNECT => true, CURLOPT_MAXCONNECTS => 1];
+        }
+
+        $leaseCall = $method === 'POST' && preg_match(self::LEASE_CALLS, ltrim($path, '/')) === 1;
+        $this->answerLost = false;
+        $send = fn (): array => $this->retryHandler->execute(function () use ($method, $url, $options): array {
+            try {
+                [$status, $responseBody] = $this->exchange($method, $url, $options);
+
+                return $this->parseResponse($status, $responseBody);
+            } catch (SpooledError $e) {
+                $this->answerLost = $this->answerLost || self::mayHaveBeenCarriedOut($e);
+
+                throw $e;
+            }
+        }, $method, $forceRetry, $leaseCall);
+
+        return $leaseCall ? $send() : $this->circuitBreaker->execute($send);
     }
 
     /**
-     * Execute a single HTTP request.
+     * Send one request and return the status and the body of a 2xx answer.
+     * Everything else is an exception.
      *
-     * @param string|null $body JSON-encoded request body
-     * @param array<string, mixed> $query
-     * @param array<string, string> $headers
-     * @return array<string, mixed>
+     * @param array<string, mixed> $options
+     * @return array{int, string}
      */
-    private function executeRequest(
-        string $method,
-        string $url,
-        ?string $body,
-        array $query,
-        array $headers,
-    ): array {
-        $options = [
-            RequestOptions::HEADERS => $headers,
-        ];
-
-        if ($body !== null) {
-            $options[RequestOptions::BODY] = $body;
-        }
-
-        if ($query !== []) {
-            $options[RequestOptions::QUERY] = $query;
-        }
-
+    private function exchange(string $method, string $url, array $options): array
+    {
         // Never let a failed attempt leave the previous response's headers behind.
         $this->lastResponseHeaders = [];
 
         try {
             $response = $this->guzzle->request($method, $url, $options);
-
-            $statusCode = $response->getStatusCode();
-            $responseBody = (string) $response->getBody();
-            $responseHeaders = $this->flattenHeaders($response->getHeaders());
-            $this->recordResponse($responseHeaders);
-
-            // Handle error responses
-            if ($statusCode >= 400) {
-                throw SpooledError::fromResponse($statusCode, $responseBody, $responseHeaders);
+            $status = $response->getStatusCode();
+            $body = (string) $response->getBody();
+        } catch (TransferException $e) {
+            // The error number, not the wording: cURL changed "timed out" to
+            // "Connection timeout after ..." for some of these.
+            if (self::isTimeout($e)) {
+                throw new TimeoutError('Request timed out: ' . $e->getMessage(), $this->options->requestTimeout, $e);
             }
 
-            // Parse response
-            return $this->parseResponse($responseBody);
-        } catch (ConnectException $e) {
-            if (str_contains($e->getMessage(), 'timed out')) {
-                throw new TimeoutError(
-                    'Request timed out: ' . $e->getMessage(),
-                    $this->options->requestTimeout,
-                    $e,
-                );
-            }
-
-            throw new NetworkError('Connection failed: ' . $e->getMessage(), $e);
-        } catch (RequestException $e) {
-            if (str_contains($e->getMessage(), 'timed out')) {
-                throw new TimeoutError(
-                    'Request timed out: ' . $e->getMessage(),
-                    $this->options->requestTimeout,
-                    $e,
-                );
-            }
-
-            if ($e->hasResponse() && ($response = $e->getResponse()) !== null) {
-                $responseHeaders = $this->flattenHeaders($response->getHeaders());
-                $this->recordResponse($responseHeaders);
-
-                throw SpooledError::fromResponse(
-                    $response->getStatusCode(),
-                    (string) $response->getBody(),
-                    $responseHeaders,
-                );
-            }
-
-            throw new NetworkError('Request failed: ' . $e->getMessage(), $e);
-        } catch (SpooledError $e) {
-            throw $e;
+            throw new NetworkError(
+                ($e instanceof NetworkExceptionInterface ? 'Connection failed: ' : 'Request failed: ') . $e->getMessage(),
+                $e,
+            );
         } catch (Throwable $e) {
             throw new NetworkError('Unexpected error: ' . $e->getMessage(), $e);
         }
+
+        $headers = $this->flattenHeaders($response->getHeaders());
+        $this->recordResponse($headers);
+
+        if ($status >= 400) {
+            throw SpooledError::fromResponse($status, $body, $headers);
+        }
+        if ($status >= 300) {
+            throw SpooledError::redirect($status, $response->getHeaderLine('Location'), $this->baseUri() . $url);
+        }
+
+        return [$status, $body];
+    }
+
+    /**
+     * Whether the API may have carried out a request that ended like this.
+     */
+    private static function mayHaveBeenCarriedOut(SpooledError $error): bool
+    {
+        if ($error instanceof NetworkError) {
+            $previous = $error->getPrevious();
+
+            return $previous instanceof TransferException
+                && !($previous instanceof ConnectException && self::failedBeforeSending($previous));
+        }
+
+        return $error instanceof TimeoutError || $error->statusCode === 408 || $error->statusCode >= 500;
+    }
+
+    private static function isTimeout(TransferException $e): bool
+    {
+        // Guzzle 8 has classes for it, Guzzle 7 only the cURL error number.
+        return $e instanceof ConnectTimeoutException
+            || $e instanceof NetworkTimeoutException
+            || $e instanceof ResponseTimeoutException
+            || self::curlError($e) === self::CURL_TIMED_OUT
+            || str_contains($e->getMessage(), 'timed out');
+    }
+
+    private static function failedBeforeSending(ConnectException $e): bool
+    {
+        // Guzzle 8 throws it only while the connection is being set up, and no
+        // longer says which cURL error it was.
+        return !method_exists($e, 'getHandlerContext') || in_array(self::curlError($e), self::NOT_SENT, true);
+    }
+
+    /** The cURL error number, which Guzzle 7 passes on. */
+    private static function curlError(TransferException $e): ?int
+    {
+        return method_exists($e, 'getHandlerContext') ? ($e->getHandlerContext()['errno'] ?? null) : null;
+    }
+
+    private function baseUri(): string
+    {
+        return BaseUrl::root($this->options->baseUrl) . '/';
+    }
+
+    /**
+     * Write every `DateTimeInterface` as RFC 3339, the only form the API reads.
+     * `json_encode()` would dump the object (`{"date": ..., "timezone": ...}`).
+     * Opaque JSON of the caller (`payload`, `metadata`, ...) is left alone.
+     *
+     * @param array<array-key, mixed> $data
+     * @return array<array-key, mixed>
+     */
+    private static function datesToText(array $data): array
+    {
+        foreach ($data as $key => $value) {
+            if (is_string($key) && Casing::isOpaque($key)) {
+                continue;
+            }
+            if ($value instanceof DateTimeInterface) {
+                $data[$key] = ListQuery::rfc3339($value);
+            } elseif (is_array($value)) {
+                $data[$key] = self::datesToText($value);
+            }
+        }
+
+        return $data;
     }
 
     /**
      * JSON-encode a request body.
      *
      * A top-level empty array is an empty JSON object (every endpoint takes an
-     * object; `[]` was rejected), and floats keep their fraction (`1.0` stays
-     * `1.0`, not `1`).
+     * object; `[]` was rejected), and so is an empty `metadata`, `settings` or
+     * `custom_limits`, which are objects too. An empty `payload` stays `[]`: it
+     * may be a list, so pass `new stdClass()` to send `{}`. Floats keep their
+     * fraction (`1.0` stays `1.0`, not `1`).
      *
      * @param array<string, mixed> $body
      * @throws InvalidArgumentException when the body cannot be encoded
      */
     private function encodeBody(array $body): string
     {
+        $body = Casing::keysToSnakeCase(self::datesToText($body));
+        foreach (['metadata', 'settings', 'custom_limits'] as $key) {
+            if (($body[$key] ?? null) === []) {
+                $body[$key] = new stdClass();
+            }
+        }
+
         try {
             return json_encode(
                 $body === [] ? new stdClass() : $body,
@@ -471,7 +575,8 @@ class HttpClient
 
         // Add custom headers from options
         foreach ($this->options->headers as $name => $value) {
-            $headers[$name] = $value;
+            // Guzzle 8 refuses a number, which Guzzle 7 sent as text.
+            $headers[$name] = is_int($value) || is_float($value) ? (string) $value : $value;
         }
 
         // Add auth header - Node/Python semantics:
@@ -514,56 +619,47 @@ class HttpClient
             $query = Casing::keysToSnakeCase($query);
         }
 
-        $this->circuitBreaker->execute(function () use ($url, $rawBody, $query, $allHeaders): void {
-            $this->retryHandler->execute(function () use ($url, $rawBody, $query, $allHeaders): void {
-                $options = [
-                    RequestOptions::HEADERS => $allHeaders,
-                    RequestOptions::BODY => $rawBody,
-                ];
+        $options = [
+            RequestOptions::HEADERS => $allHeaders,
+            RequestOptions::BODY => $rawBody,
+        ];
+        if ($query !== []) {
+            $options[RequestOptions::QUERY] = $query;
+        }
 
-                if ($query !== []) {
-                    $options[RequestOptions::QUERY] = $query;
-                }
-
-                $this->lastResponseHeaders = [];
-                $response = $this->guzzle->request('POST', $url, $options);
-
-                $statusCode = $response->getStatusCode();
-                $responseBody = (string) $response->getBody();
-                $responseHeaders = $this->flattenHeaders($response->getHeaders());
-                $this->recordResponse($responseHeaders);
-
-                if ($statusCode >= 400) {
-                    throw SpooledError::fromResponse($statusCode, $responseBody, $responseHeaders);
-                }
-            }, 'POST', true);
-        });
+        $this->circuitBreaker->execute(
+            fn (): array => $this->retryHandler->execute(
+                fn (): array => $this->exchange('POST', $url, $options),
+                'POST',
+                true,
+            ),
+        );
     }
 
     /**
-     * Parse response body as JSON and convert keys to camelCase.
+     * Parse the body of a 2xx answer as JSON and convert keys to camelCase.
+     *
+     * Several endpoints answer with an empty body. Anything else that is not a
+     * JSON object or list did not come from the API (a login page, a proxy) and
+     * used to look like a success with empty fields.
+     *
+     * Integers beyond PHP_INT_MAX become strings: as floats they lost digits.
      *
      * @return array<string, mixed>
      */
-    private function parseResponse(string $body): array
+    private function parseResponse(int $status, string $body): array
     {
-        if ($body === '' || $body === '{}') {
+        $trimmed = trim($body);
+        if ($trimmed === '' || $trimmed === 'null') {
             return [];
         }
 
-        try {
-            $data = json_decode($body, true, 512, JSON_THROW_ON_ERROR);
-
-            if (!is_array($data)) {
-                return [];
-            }
-
-            // Convert response keys to camelCase
-            return Casing::keysToCamelCase($data);
-        } catch (JsonException) {
-            // Return raw body wrapped in a data key if not valid JSON
-            return ['data' => $body];
+        $data = json_decode($trimmed, true, 512, JSON_BIGINT_AS_STRING);
+        if (!is_array($data)) {
+            throw SpooledError::invalidResponse($status, 'it is not a JSON object or list', $body);
         }
+
+        return Casing::keysToCamelCase($data);
     }
 
     /**
