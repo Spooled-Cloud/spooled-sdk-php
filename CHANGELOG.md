@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.9.1] - 2026-12-24
+### Fixed
+
+- A result that the API refuses (invalid, too large, or one it cannot store) now fails the job
+  with the reason. The job stayed `processing` until its lease ended and then ran again, to the
+  same end.
+- The WebSocket client no longer takes the time a slow message handler needs for silence of the
+  server. It closed a healthy connection after such a handler.
+- `disconnect()` inside a `connected` or `reconnecting` handler ends the connection. `connect()`
+  hung after it, or connected again.
+- An attempt to open a WebSocket ends after 30 seconds without an answer to the handshake. It
+  waited for ever for a server that accepts connections and says nothing.
+
 ## [1.9.0] - 2026-12-24
 ### Upgrading
 

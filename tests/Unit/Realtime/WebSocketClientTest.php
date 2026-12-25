@@ -552,6 +552,50 @@ final class WebSocketClientTest extends TestCase
     }
 
     #[Test]
+    #[DataProvider('handlersOfAnEvent')]
+    public function the_time_a_handler_takes_is_no_silence(string $handler): void
+    {
+        $client = $this->client();
+        $client->on($handler, function () use ($client): void {
+            // Stands for a handler that works for 91 seconds.
+            $this->setProperty($client, 'lastMessageAt', microtime(true) - 91);
+
+            throw new RuntimeException('A handler that fails took its time too');
+        });
+        $this->attachFakeConnection($client);
+        $this->setProperty($client, 'running', true);
+        $this->invoke($client, 'noteConnected');
+
+        $this->invokeHandleMessage($client, '{"type":"JobCreated","data":{"job_id":"j"}}');
+        $this->invoke($client, 'checkLiveness');
+        $ended = $this->propertyValue($client, 'connection') === null;
+        $client->disconnect();
+
+        $this->assertFalse($ended);
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function handlersOfAnEvent(): iterable
+    {
+        yield 'of its type' => ['job.created'];
+        yield 'of all messages' => ['message'];
+    }
+
+    #[Test]
+    public function disconnect_in_the_reconnecting_handler_plans_no_reconnect(): void
+    {
+        $client = $this->client();
+        $client->on('reconnecting', static fn () => $client->disconnect());
+        $this->setProperty($client, 'running', true);
+
+        $this->invoke($client, 'connectionRefused', new RuntimeException('Connection refused'));
+        $left = array_keys($this->propertyValue($client, 'timers'));
+        $client->disconnect();
+
+        $this->assertSame([], $left);
+    }
+
+    #[Test]
     public function a_refusal_that_cannot_change_stops_the_client_and_an_outage_does_not(): void
     {
         foreach ([403 => true, 404 => true, 301 => true, 401 => true, 429 => false, 408 => false, 503 => false] as $status => $stops) {

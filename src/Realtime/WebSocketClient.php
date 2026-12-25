@@ -62,6 +62,12 @@ final class WebSocketClient
     private const LIVENESS_CHECK_SECONDS = 10.0;
 
     /**
+     * How long an attempt to connect may take (seconds). The connector limits
+     * the way to the server, but not the wait for its answer to the handshake.
+     */
+    private const HANDSHAKE_TIMEOUT_SECONDS = 30.0;
+
+    /**
      * WebSocket close code 1008 (policy violation). The server uses it when the
      * access token expired or authorization was revoked, and it means that
      * token must not be presented again.
@@ -100,6 +106,9 @@ final class WebSocketClient
     private bool $running = false;
 
     private mixed $connection = null;
+
+    /** The promise of the connector while a connection is being opened. */
+    private mixed $attempt = null;
 
     private int $reconnectDelay = 1000;
 
@@ -151,7 +160,7 @@ final class WebSocketClient
     /** A subscription for a queue or a job was made: from then on only matching events count. */
     private bool $filtered = false;
 
-    /** Goes up with every connect() and disconnect(); what belongs to an older one is dropped. */
+    /** Goes up with every connect() and disconnect() and with an unanswered attempt; what belongs to an older one is dropped. */
     private int $generation = 0;
 
     /** When the last message arrived on the current socket. */
@@ -334,6 +343,10 @@ final class WebSocketClient
         $this->timers = [];
         $this->connectedAt = null;
 
+        $attempt = $this->attempt;
+        $this->attempt = null;
+        $attempt?->cancel();
+
         $connection = $this->connection;
         $this->connection = null;
         if ($connection !== null) {
@@ -401,7 +414,15 @@ final class WebSocketClient
 
         $generation = $this->generation;
 
-        $connector($url)->then(
+        $this->timers['handshake'] = $loop->addTimer(self::HANDSHAKE_TIMEOUT_SECONDS, function (): void {
+            // Dropped first: the connector's own error for it names the address with the token.
+            $this->dropConnection();
+            $this->connectionRefused(new RuntimeException(
+                'No answer to the WebSocket handshake for ' . (int) self::HANDSHAKE_TIMEOUT_SECONDS . ' seconds',
+            ));
+        });
+        $this->attempt = $connector($url);
+        $this->attempt->then(
             function (\Ratchet\Client\WebSocket $conn) use ($generation): void {
                 if ($generation !== $this->generation) {
                     // disconnect() was called while this was being opened.
@@ -410,9 +431,13 @@ final class WebSocketClient
                     return;
                 }
 
+                $this->attemptEnded();
                 $this->connection = $conn;
                 $this->noteConnected();
                 $this->emit('connected', []);
+                if ($this->connection !== $conn) {
+                    return; // The handler called disconnect().
+                }
 
                 // Replay pending subscriptions on (re)connect.
                 foreach ($this->subscriptions as $sub) {
@@ -442,10 +467,17 @@ final class WebSocketClient
             },
             function (Throwable $e) use ($generation): void {
                 if ($generation === $this->generation) {
+                    $this->attemptEnded();
                     $this->connectionRefused($e);
                 }
             },
         );
+    }
+
+    private function attemptEnded(): void
+    {
+        $this->attempt = null;
+        $this->cancelTimer('handshake');
     }
 
     /**
@@ -622,6 +654,9 @@ final class WebSocketClient
                 $this->logger->warning('Message handler error', ['error' => $e->getMessage()]);
             }
         }
+
+        // Nothing is read while a handler works, so that time is no silence of the server.
+        $this->lastMessageAt = microtime(true);
     }
 
     /**
@@ -773,7 +808,11 @@ final class WebSocketClient
         );
 
         $this->logger->info('Reconnecting in {delay}ms', ['delay' => $delay]);
+        $generation = $this->generation;
         $this->emit('reconnecting', ['delay' => $delay, 'attempt' => $this->reconnectAttempts]);
+        if ($generation !== $this->generation) {
+            return; // The handler called disconnect().
+        }
 
         $this->timers['reconnect'] = \React\EventLoop\Loop::get()->addTimer($delay / 1000, function (): void {
             unset($this->timers['reconnect']);

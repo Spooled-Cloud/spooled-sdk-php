@@ -684,7 +684,7 @@ final class SpooledWorkerTest extends TestCase
     #[Test]
     public function package_version_is_the_default_http_and_worker_version(): void
     {
-        $this->assertSame('1.9.0', Version::VERSION);
+        $this->assertSame('1.9.1', Version::VERSION);
         $this->assertSame(Version::USER_AGENT, ClientOptions::DEFAULT_USER_AGENT);
     }
 
@@ -1451,7 +1451,7 @@ final class SpooledWorkerTest extends TestCase
     }
 
     /**
-     * One job whose acknowledgement never works.
+     * One job whose result the API never takes; it would take a failure.
      *
      * @param array<string, mixed> $options
      * @return array{TestSpooledWorker, list<float>} The worker, and when an acknowledgement was sent
@@ -1460,6 +1460,9 @@ final class SpooledWorkerTest extends TestCase
     {
         $attempts = [];
         $worker = $this->createWorker($options, static function (string $path) use (&$attempts, &$worker, $error): array {
+            if (str_ends_with($path, '/fail')) {
+                return ['success' => true];
+            }
             $attempts[] = $worker->clock;
 
             throw $error;
@@ -1510,12 +1513,44 @@ final class SpooledWorkerTest extends TestCase
 
         $this->assertGreaterThan(60.0, end($attempts));
         $this->assertLessThan(120.0, $worker->clock);
+        $this->assertSame(1, $worker->getFailedJobs());
 
         // A proxy that has a backend only now and then says nothing about the job.
         foreach ([SpooledError::fromResponse(502, '<html>'), SpooledError::fromResponse(404, '404 page not found'), new NetworkError('reset'), new RateLimitError('slow down')] as $outage) {
-            [, $attempts] = $this->settleInVain($outage, true, ['leaseDuration' => 300]);
+            [$worker, $attempts] = $this->settleInVain($outage, true, ['leaseDuration' => 300]);
 
             $this->assertEqualsWithDelta(299.0, end($attempts), 0.01);
+            $this->assertSame(0, $worker->getFailedJobs());
+        }
+    }
+
+    #[Test]
+    public function a_result_that_is_refused_fails_the_job_with_the_reason(): void
+    {
+        foreach ([
+            SpooledError::fromResponse(413, '{"code":"PAYLOAD_TOO_LARGE","message":"Payload too large"}'),
+            // The limit of a proxy is just as final.
+            SpooledError::fromResponse(413, '<html>413 Request Entity Too Large</html>'),
+            SpooledError::fromResponse(400, '{"code":"INVALID_JSON","message":"Invalid JSON"}'),
+            SpooledError::fromResponse(422, '{"code":"VALIDATION_ERROR","message":"Validation failed"}'),
+        ] as $refusal) {
+            [$worker, $events] = $this->settleWith('complete', [$refusal]);
+
+            $this->assertSame(['error', 'job:failed'], $events);
+            $this->assertSame([0, 1], [$worker->getCompletedJobs(), $worker->getFailedJobs()]);
+            $this->assertSame(['jobs/job-123/complete', 'jobs/job-123/fail'], $this->postedPaths());
+            $this->assertSame("The server did not accept the job result: {$refusal->getMessage()}", $this->posts[1]['body']['error'] ?? null);
+        }
+    }
+
+    #[Test]
+    public function a_page_of_a_proxy_is_no_refusal_of_the_result(): void
+    {
+        foreach ([400, 422, 500] as $status) {
+            [, $events] = $this->settleWith('complete', [SpooledError::fromResponse($status, '<html>')]);
+
+            $this->assertSame(['error'], $events);
+            $this->assertNotContains('jobs/job-123/fail', $this->postedPaths());
         }
     }
 

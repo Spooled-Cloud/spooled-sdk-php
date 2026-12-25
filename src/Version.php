@@ -6,7 +6,7 @@ namespace Spooled;
 
 final class Version
 {
-    public const VERSION = '1.9.0';
+    public const VERSION = '1.9.1';
 
     public const USER_AGENT = 'spooled-php/' . self::VERSION;
 

@@ -671,7 +671,25 @@ class SpooledWorker
 
         } catch (Throwable $e) {
             $this->reportWorkerError($e, $job, 'complete');
+
+            if (self::isResultRefused($e)) {
+                // Without a fail the job would stay processing until its lease ends,
+                // and then run again to the same end.
+                $this->failJob($job, "The server did not accept the job result: {$e->getMessage()}");
+            }
         }
+    }
+
+    /**
+     * Whether a complete failed because of the result itself: the API finds it
+     * invalid or cannot store it, or it is too large. A 413 counts whoever sent it,
+     * because the limit of a proxy is just as final.
+     */
+    private static function isResultRefused(Throwable $error): bool
+    {
+        return $error instanceof SpooledError
+            && ($error->statusCode === 413
+                || (!$error->isForeignAnswer() && in_array($error->statusCode, [400, 422, 500], true)));
     }
 
     /**
