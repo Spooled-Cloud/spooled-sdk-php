@@ -230,6 +230,16 @@ foreach ($claimed->jobs as $job) {
 }
 ```
 
+A claimed job that will not be run can be given back instead: it is claimable at
+once and no retry is counted (API 0.1.134 or later). A second release, or one
+after the lease was lost, is a `ConflictError`.
+
+```php
+<?php
+
+$client->jobs->release($job->id, ['workerId' => $workerId, 'leaseId' => $job->leaseId]);
+```
+
 ### Workers
 
 Process jobs with the built-in worker runtime. `SpooledWorker` uses short-lived
@@ -253,9 +263,8 @@ $worker = new SpooledWorker($client, [
     'queueName' => 'my-queue',
     // Handlers run one at a time in this process (one job claimed per poll);
     // run several worker processes for parallelism.
-    // No 'workerId': the server generates a unique one. Worker ids are global
-    // across all Spooled customers, so never use a fixed name or a bare
-    // hostname; see "Worker ids" below to pin a stable one.
+    // No 'workerId': the server generates a unique one; see "Worker ids" below
+    // to pin a stable one.
 ]);
 
 $worker->process(function (JobContext $ctx): array {
@@ -289,11 +298,11 @@ $worker->start();
 
 #### Worker ids
 
-**Worker ids are one namespace shared by every Spooled customer, so a `workerId` must be unique to you:** a fixed name such as `worker-1` or `emails-worker-01`, or a bare hostname, may already belong to another organization, and registration then fails with `HTTP 409` (`ConflictError`, "This worker_id cannot be used"). Omit `workerId` and the server generates a unique id at every `start()`.
+Worker ids belong to your organization (API 0.1.134 or later; before that, all customers shared them). Omit `workerId` and the server generates a unique id at every `start()`. Give each process that runs at the same time an id of its own.
 
 A pinned id (1-128 characters from `[A-Za-z0-9._-]`) makes registration an
 upsert, so a restarted process reuses its worker row instead of leaving the old
-one against the plan worker cap for about two minutes. Build it from a prefix,
+one against the plan worker cap for another 90 seconds. Build it from a prefix,
 the hostname and a random suffix, generate it once, and keep it in your
 deployment config (for example `SPOOLED_WORKER_ID`):
 
@@ -315,7 +324,12 @@ shutdown timeout`). See [docs/workers.md](docs/workers.md).
 
 Registered workers report what they did: `$client->workers->get($id)` and
 `workers->list()` carry `jobsProcessed` (jobs completed) and `jobsFailed`
-(failures reported: each retry it caused and each dead-letter).
+(failures reported: each retry it caused and each dead-letter). `workers->list()`
+returns at most 100; `hasMore` says to ask again with `offset` (API 0.1.135).
+
+A job that was claimed but not begun when `stop()` came is given back with
+`release`, so another worker has it at once and no retry is counted (see
+[docs/workers.md](docs/workers.md#graceful-shutdown)).
 
 ### Workflows (DAGs)
 
@@ -479,6 +493,10 @@ $sse->on('error', function (array $event): void {
 });
 ```
 
+The SDK listens to the event stream of the organization. It has no wrapper for the
+API's per-job and per-queue routes (`/events/jobs/{id}`, `/events/queues/{name}`):
+use `subscribeToJob()` or `subscribeToQueue()` instead.
+
 #### Direct SSE Client
 
 ```php
@@ -576,8 +594,9 @@ $client->webhooks->delete($webhook->id);
 Events: `job.created`, `job.started`, `job.completed`, `job.failed`,
 `job.cancelled`, `job.deadlettered`, `job.retried`, `queue.paused`,
 `queue.resumed`, `worker.registered`, `worker.deregistered`,
-`schedule.triggered`, `workflow.completed` and `workflow.failed`
-(`WebhookEvent` has a case for each). `format` is `json` (the signed JSON
+`schedule.triggered`, `workflow.completed`, `workflow.failed` and
+`workflow.cancelled` (API 0.1.135; the body of `workflow.failed`, status
+`cancelled`) (`WebhookEvent` has a case for each). `format` is `json` (the signed JSON
 envelope, the default), `slack`, `discord` or `teams`. An unknown event or
 format is a `ValidationError` (400). Read back, `Webhook::$events` and
 `Webhook::$format` are plain strings, so values the API adds later still parse.
@@ -905,9 +924,7 @@ echo "Created job: {$result['jobId']}\n";
 // Get queue stats
 $stats = $grpc->queue->getStats(['queueName' => 'fast-jobs']);
 
-// Register a worker. Leave out workerId: worker ids are global across all
-// Spooled customers, so a fixed one may already be taken (ALREADY_EXISTS).
-// The server generates a unique id.
+// Register a worker. Without a workerId the server generates one.
 $worker = $grpc->workers->register([
     'queueName' => 'fast-jobs',
     'hostname' => gethostname() ?: 'php-worker',
@@ -949,6 +966,10 @@ gRPC carries `payload` and `result` as `google.protobuf.Struct`. A payload must
 therefore be a JSON object: a list or scalar payload does not arrive as sent
 (the server gets an empty or re-keyed object), and integers beyond 2^53 lose
 precision. REST (`$client->jobs->create()`) keeps such payloads exactly.
+
+`$grpc->queue->release(['jobId' => ..., 'workerId' => ..., 'leaseId' => ...])` gives a
+dequeued job back without running it, with no retry counted. The gRPC client is
+unary only: it has no `StreamJobs` or `ProcessJobs` wrapper.
 
 ### Standalone gRPC Client
 
@@ -1048,7 +1069,7 @@ with `errorCode` `"INVALID_RESPONSE"`.
 
 ## Version Source
 
-Release `1.8.0` is defined once in `Spooled\Version::VERSION`. The default HTTP `User-Agent` and default `SpooledWorker` registration version derive from that constant. Application metadata may override the worker version explicitly.
+Release `1.9.0` is defined once in `Spooled\Version::VERSION`. The default HTTP `User-Agent` and default `SpooledWorker` registration version derive from that constant. Application metadata may override the worker version explicitly.
 
 ## Development
 

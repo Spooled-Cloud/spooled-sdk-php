@@ -113,12 +113,10 @@ final class JobsResourceTest extends TestCase
         $jobs->fail('job_1', ['workerId' => 'w1', 'error' => str_repeat("\u{00e9}", 3000)]);
         $jobs->fail('job_1', ['workerId' => 'w1', 'error' => str_repeat("\u{1F680}", 2100)]);
 
-        $this->assertSame(2048, strlen($calls[0][1]['error']));
-        // 2048 characters, not 2048 bytes: nothing was cut mid-sequence.
-        $this->assertSame(2048, mb_strlen($calls[1][1]['error'], 'UTF-8'));
-        $this->assertSame(1, preg_match('//u', $calls[1][1]['error']));
-        $this->assertSame(2048, mb_strlen($calls[2][1]['error'], 'UTF-8'));
-        $this->assertSame(1, preg_match('//u', $calls[2][1]['error']));
+        // Bytes, not characters, as the API counts them; nothing is cut mid-sequence.
+        $this->assertSame(4096, strlen($calls[0][1]['error']));
+        $this->assertSame(str_repeat("\u{00e9}", 2048), $calls[1][1]['error']);
+        $this->assertSame(str_repeat("\u{1F680}", 1024), $calls[2][1]['error']);
     }
 
     #[Test]
@@ -139,13 +137,15 @@ final class JobsResourceTest extends TestCase
     #[Test]
     public function failure_text_helper_handles_exact_boundaries(): void
     {
-        $this->assertSame(str_repeat('a', 2048), FailureText::coerce(str_repeat('a', 2048)));
+        $this->assertSame(str_repeat('a', 4096), FailureText::coerce(str_repeat('a', 4096)));
         // White space of any kind is nothing to the API, which refuses an empty text.
         $this->assertSame(FailureText::DEFAULT_MESSAGE, FailureText::coerce("\u{A0}\u{2003}\x0C\n"));
         $this->assertTrue(FailureText::isStoredAs("\u{3000}boom: a\u{A0}b\x0C\u{A0}", "boom: a\u{A0}b"));
         $this->assertFalse(FailureText::isStoredAs('boom', 'bang'));
         $this->assertFalse(FailureText::isStoredAs('boom', null));
-        $this->assertSame(str_repeat('a', 2048), FailureText::coerce(str_repeat('a', 2049)));
+        $this->assertSame(str_repeat('a', 4096), FailureText::coerce(str_repeat('a', 4097)));
+        // A character that does not fit whole is left out.
+        $this->assertSame(str_repeat('a', 4093), FailureText::coerce(str_repeat('a', 4093) . "\u{1F680}"));
         $this->assertSame('Job failed', FailureText::coerce(null));
     }
 

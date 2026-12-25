@@ -23,6 +23,8 @@ use Spooled\V1\FailResponse;
 use Spooled\V1\Job;
 use Spooled\V1\RegisterWorkerRequest;
 use Spooled\V1\RegisterWorkerResponse;
+use Spooled\V1\ReleaseRequest;
+use Spooled\V1\ReleaseResponse;
 use Spooled\V1\RenewLeaseRequest;
 use Spooled\V1\RenewLeaseResponse;
 
@@ -59,6 +61,16 @@ final class RecordingGrpcQueueClient
      * When set, Complete, Fail, and RenewLease return this status instead of OK.
      */
     public ?object $statusOverride = null;
+
+    /** @param array<string, mixed> $options */
+    public function Release(ReleaseRequest $request, array $metadata = [], array $options = []): ImmediateGrpcCall
+    {
+        $this->requests['release'] = $request;
+        $response = new ReleaseResponse();
+        $response->setSuccess(true);
+
+        return new ImmediateGrpcCall($response, $this->statusOverride);
+    }
 
     /** @param array<string, mixed> $options */
     public function Dequeue(DequeueRequest $request, array $metadata = [], array $options = []): ImmediateGrpcCall
@@ -332,6 +344,7 @@ final class GrpcClientTest extends TestCase
             'expired' => ['complete', 'Lease expired'],
             'mismatch' => ['fail', "lease_id does not match the job's current lease; this worker no longer holds it"],
             'renew' => ['renewLease', 'Lease expired'],
+            'release' => ['release', 'Lease expired'],
         ];
     }
 
@@ -365,6 +378,16 @@ final class GrpcClientTest extends TestCase
             $this->assertSame(\Grpc\STATUS_FAILED_PRECONDITION, $error->getCode());
             $this->assertSame('gRPC error: ' . $detail, $error->getMessage());
         }
+    }
+
+    public function testReleaseSendsTheClaim(): void
+    {
+        $transport = new RecordingGrpcQueueClient();
+        $result = $this->queueResource($transport)->release(['jobId' => 'job-1', 'workerId' => 'worker-1', 'leaseId' => 'lease-1']);
+
+        $request = $transport->requests['release'];
+        $this->assertSame(['success' => true], $result);
+        $this->assertSame(['job-1', 'worker-1', 'lease-1'], [$request->getJobId(), $request->getWorkerId(), $request->getLeaseId()]);
     }
 
     public function testAFinishedJobIsNotReportedAsLeaseExpired(): void

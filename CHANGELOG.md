@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-24
+### Upgrading
+
+- A worker no longer runs a job whose claim was answered after `stop()`: it gives
+  it back to the queue. On a server older than 0.1.134, which cannot do that, the
+  job waits for the end of its lease and counts a retry.
+- `FailureText::MAX_LENGTH` is now 4096 and counts bytes, not characters. A long
+  text of non-ASCII characters is therefore cut earlier than before, at what the
+  API stores.
+- `workers->list()` still returns at most 100 workers per call. From API 0.1.135
+  ask for the others with `offset` while `hasMore` is true.
+
+### Added
+
+- `jobs->release()` and the gRPC `queue->release()`: give a claimed job back
+  without running it, with no retry counted (API 0.1.134 or later).
+- `WorkerList::$hasMore` for paging the worker list.
+- `WebhookEvent::WORKFLOW_CANCELLED` and `Schedule::$lastRunStatus` (API 0.1.135).
+- `Job::wasSent()` and `Schedule::wasSent()` tell whether a value such as the
+  payload of a listed job, or `maxRetries` after `create()`, was in the API's
+  answer or is a default.
+
+### Changed
+
+- At a stop the worker gives back the jobs it has claimed and not begun.
+
+### Fixed
+
+- A failure message is cut at 4096 bytes, without splitting a character, instead
+  of at 2048 characters.
+- The documentation said that worker ids are shared by all customers; since API
+  0.1.134 they belong to your organization.
+
 ## [1.8.0] - 2026-12-24
 
 ### Security

@@ -66,13 +66,11 @@ final readonly class WorkerConfig
          *
          * Set it and registration becomes an upsert: a restarting process
          * reuses the row it already owns instead of leaving the old one holding
-         * a plan worker-cap slot until the stale-worker reaper clears it about
-         * two minutes later. Worker ids are global across all Spooled
-         * organizations, so the value must be unique to you as well as stable:
-         * a fixed name or a bare hostname may already be taken (HTTP 409,
-         * `ConflictError`). Use a prefix, the hostname and a random suffix
-         * generated once and kept in your config - never a PID or a UUID
-         * generated at every start. Leave it null and the server generates a
+         * a plan worker-cap slot until it has been silent for 90 seconds.
+         * Worker ids belong to your organization (API 0.1.134
+         * or later); processes that run at the same time need different ones,
+         * and it must stay the same across restarts (never a PID or a UUID
+         * generated at every start). Leave it null and the server generates a
          * unique id.
          */
         public ?string $workerId = null,

@@ -8,6 +8,7 @@ use Closure;
 use Exception;
 use InvalidArgumentException;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\RequiresPhpExtension;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\TestCase;
@@ -25,6 +26,7 @@ use Spooled\Errors\RateLimitError;
 use Spooled\Errors\ServerError;
 use Spooled\Errors\SpooledError;
 use Spooled\Http\HttpClient;
+use Spooled\Resources\BaseResource;
 use Spooled\Resources\JobsResource;
 use Spooled\Resources\WorkersResource;
 use Spooled\SpooledClient;
@@ -55,6 +57,17 @@ final class CallbackHttpClient extends HttpClient
         bool $skipApiPrefix = false,
         bool $forceRetry = false,
     ): array {
+        return ($this->responder)($path, $body);
+    }
+
+    /** @var list<float> Time limits of the calls made with one */
+    public array $limits = [];
+
+    /** @return array<string, mixed> */
+    public function postWithin(string $path, array $body, float $seconds): array
+    {
+        $this->limits[] = $seconds;
+
         return ($this->responder)($path, $body);
     }
 
@@ -671,7 +684,7 @@ final class SpooledWorkerTest extends TestCase
     #[Test]
     public function package_version_is_the_default_http_and_worker_version(): void
     {
-        $this->assertSame('1.8.0', Version::VERSION);
+        $this->assertSame('1.9.0', Version::VERSION);
         $this->assertSame(Version::USER_AGENT, ClientOptions::DEFAULT_USER_AGENT);
     }
 
@@ -1029,6 +1042,97 @@ final class SpooledWorkerTest extends TestCase
 
         $this->assertSame(['job-1'], $ran);
         $this->assertContains('jobs/job-1/complete', array_column($this->posts, 'path'));
+    }
+
+    // --- A stop gives back what has not begun ---
+
+    #[Test]
+    #[DataProvider('releaseAnswers')]
+    #[RequiresPhpExtension('pcntl')]
+    #[RequiresPhpExtension('posix')]
+    public function a_job_whose_claim_arrives_after_stop_is_released_and_not_run(?Throwable $refusal): void
+    {
+        $ref = new stdClass();
+        $errors = [];
+        $lifecycle = $this->lifecycleResponder(
+            [[$this->rawJob()]],
+            onClaim: static function () use ($ref): void {
+                $ref->worker->stop();
+            },
+        );
+        $worker = $this->createWorker(
+            ['pollInterval' => 10],
+            static function (string $path, ?array $body) use ($lifecycle, $refusal): array {
+                if ($refusal !== null && str_ends_with($path, '/release')) {
+                    throw $refusal;
+                }
+
+                return $lifecycle($path, $body);
+            },
+        );
+        $ref->worker = $worker;
+        $worker->on('worker:error', static function (array $event) use (&$errors): void {
+            $errors[] = $event;
+        });
+        $ran = 0;
+        $worker->process(static function () use (&$ran): array {
+            $ran++;
+
+            return [];
+        });
+
+        $worker->start();
+
+        $this->assertSame(0, $ran);
+        $this->assertSame([], $errors);
+        $this->assertSame(
+            ['workers/register', 'jobs/claim', 'jobs/job-1/release', 'workers/worker-1/deregister'],
+            $this->postedPaths(),
+        );
+        $release = $this->posts[array_search('jobs/job-1/release', array_column($this->posts, 'path'), true)];
+        $this->assertSame(['workerId' => 'worker-1', 'leaseId' => 'lease-job-1'], $release['body']);
+    }
+
+    /** @return array<string, array{?Throwable}> */
+    public static function releaseAnswers(): array
+    {
+        return [
+            'released' => [null],
+            'an older server' => [new NotFoundError('Not found')],
+            'the lease is lost' => [new ConflictError('Lease expired')],
+            'no answer' => [new NetworkError('Connection failed')],
+        ];
+    }
+
+    #[Test]
+    public function every_unbegun_job_of_a_batch_is_released_within_what_the_stop_has_left(): void
+    {
+        $worker = $this->createWorker(['shutdownTimeout' => 2000]);
+        $ran = 0;
+        $worker->process(static function () use (&$ran): array {
+            $ran++;
+
+            return [];
+        });
+        $this->markRunning($worker);
+        $worker->stop();
+
+        $this->invokePrivate($worker, 'processClaimedJobs', [
+            $this->claimedJob('lease-1', 'job-1'),
+            $this->claimedJob('lease-2', 'job-2'),
+        ]);
+
+        $this->assertSame(0, $ran);
+        $this->assertSame(['jobs/job-1/release', 'jobs/job-2/release'], $this->postedPaths());
+        $jobs = (new ReflectionClass(SpooledClient::class))->getProperty('jobs');
+        $client = (new ReflectionClass(SpooledWorker::class))->getProperty('client')->getValue($worker);
+        $http = (new ReflectionClass(BaseResource::class))->getProperty('httpClient')->getValue($jobs->getValue($client));
+        $this->assertInstanceOf(CallbackHttpClient::class, $http);
+        $this->assertCount(2, $http->limits);
+        foreach ($http->limits as $limit) {
+            $this->assertGreaterThan(0.0, $limit);
+            $this->assertLessThanOrEqual(2.0, $limit);
+        }
     }
 
     // --- Brief 5: job timeout ---

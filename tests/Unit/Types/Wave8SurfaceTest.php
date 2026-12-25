@@ -125,8 +125,8 @@ final class Wave8SurfaceTest extends TestCase
     #[Test]
     public function webhook_event_and_format_cover_what_the_api_accepts(): void
     {
-        $this->assertCount(14, WebhookEvent::cases());
-        foreach (['job.deadlettered', 'job.retried', 'workflow.completed', 'workflow.failed'] as $name) {
+        $this->assertCount(15, WebhookEvent::cases());
+        foreach (['job.deadlettered', 'job.retried', 'workflow.completed', 'workflow.failed', 'workflow.cancelled'] as $name) {
             $this->assertNotNull(WebhookEvent::tryFrom($name), $name);
         }
         $this->assertSame(['json', 'slack', 'discord', 'teams'], array_map(

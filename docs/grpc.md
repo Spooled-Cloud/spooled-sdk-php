@@ -105,11 +105,9 @@ $registration = $grpc->workers->register([
     'queueName' => 'emails',
     'hostname' => gethostname() ?: 'php-worker',
     'concurrency' => 5,
-    // No workerId: the server generates a unique one. Worker ids are global
-    // across all Spooled customers, so a fixed id ('emails-worker-01') or a
-    // bare hostname may already be taken (ALREADY_EXISTS). To keep one id
-    // across restarts, pass a stable id unique to you (1-128 chars,
-    // [A-Za-z0-9._-]), such as 'myapp-' . gethostname() . '-<random suffix>'
+    // No workerId: the server generates a unique one. To keep one id across
+    // restarts, pass a stable id that no other running process of your
+    // organization uses (1-128 chars, [A-Za-z0-9._-]), such as 'myapp-' . gethostname() . '-<random suffix>'
     // generated once and kept in your config.
     'metadata' => [
         'sdkVersion' => \Spooled\Version::VERSION,
@@ -173,11 +171,21 @@ $grpc->queue->renewLease([
 ]);
 ```
 
-`dequeue()` leases each job for `leaseDurationSecs` (5-3600 s). When it is omitted or `0` the server default applies (300 s on Spooled Cloud), so pass a lease that covers the job or renew before it expires. This SDK has no `StreamJobs` wrapper; a raw `StreamJobs` stream delivers one job at a time and sends the next only after the previous one is completed or failed.
+`dequeue()` leases each job for `leaseDurationSecs` (5-3600 s). When it is omitted or `0` the server default applies (300 s on Spooled Cloud), so pass a lease that covers the job or renew before it expires. The gRPC client of this SDK is unary only: it has no `StreamJobs` or `ProcessJobs` wrapper; a raw `StreamJobs` stream delivers one job at a time and sends the next only after the previous one is completed or failed.
 
 A manual loop is responsible for scheduling renewals before the lease expires and for stopping renewal before complete/fail. If you use `pcntl_fork`, create the gRPC client in the child rather than reusing a connection opened before the fork, and always terminate/reap the child before settlement.
 
 The REST-based `SpooledWorker` already handles this lifecycle for synchronous handlers; see [workers.md](workers.md).
+
+## Give a Job Back
+
+A dequeued job that will not be run can be given back, with no retry counted:
+
+```php
+$grpc->queue->release(['jobId' => $job['id'], 'workerId' => $workerId, 'leaseId' => $job['leaseId']]);
+```
+
+A lost lease, or a second release, is a `LeaseLostException`. A server older than 0.1.134 answers `UNIMPLEMENTED` (a `RuntimeException` with code 12).
 
 ## Worker Heartbeats
 

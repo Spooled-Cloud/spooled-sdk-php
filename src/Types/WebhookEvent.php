@@ -29,4 +29,6 @@ enum WebhookEvent: string
     case SCHEDULE_TRIGGERED = 'schedule.triggered';
     case WORKFLOW_COMPLETED = 'workflow.completed';
     case WORKFLOW_FAILED = 'workflow.failed';
+    /** Once per cancelled workflow; the body of workflow.failed, status `cancelled` (API 0.1.135). */
+    case WORKFLOW_CANCELLED = 'workflow.cancelled';
 }

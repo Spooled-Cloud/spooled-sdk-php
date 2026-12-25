@@ -67,6 +67,10 @@ Statuses: `pending`, `scheduled`, `processing`, `completed`, `failed`,
 or an unknown status, is a `ValidationError` (400). `Job::$status` is a plain
 string, so a status the API adds later still parses.
 
+A list has summaries: no payload, and no job timeout. `$job->payload` is `[]` there, and
+`$job->wasSent('payload')` is false; `$client->jobs->get($job->id)` has it. `updatedAt`
+is filled from API 0.1.135.
+
 ### Job History
 
 ```php
@@ -210,8 +214,23 @@ $client->jobs->fail('job_id', [
 ]);
 ```
 
-The SDK sends `Job failed` for an empty error, cuts a longer one to 2048 characters
-(never in the middle of a multi-byte character) and removes NUL characters.
+The SDK sends `Job failed` for an empty error, cuts a longer one to 4096 bytes, which
+is what the API stores (never in the middle of a multi-byte character), and removes NUL
+characters.
+
+### Release Job
+
+A claimed job that will not be run can be given back: it can be claimed again at once
+and no retry is counted (API 0.1.134 or later; an older server answers 404).
+
+```php
+$client->jobs->release('job_id', [
+    'workerId' => $workerId,
+    'leaseId' => $claimedJob->leaseId,
+]);
+```
+
+A second release, or one after the lease was lost, is a `409` (`ConflictError`).
 
 ### Heartbeat
 
@@ -329,6 +348,10 @@ $schedule = $client->schedules->create([
 ```php
 $schedules = $client->schedules->list();
 ```
+
+`$schedule->lastRunStatus` (API 0.1.135) is `running`, `success`, `failed`, or null for a
+schedule that never ran. The result of `create()` has only part of a schedule:
+`$schedule->wasSent('maxRetries')` is false where a property holds a default.
 
 ### Get Schedule
 
@@ -456,7 +479,8 @@ echo $webhook->format; // "slack"
 Events: `job.created`, `job.started`, `job.completed`, `job.failed`,
 `job.cancelled`, `job.deadlettered`, `job.retried`, `queue.paused`,
 `queue.resumed`, `worker.registered`, `worker.deregistered`,
-`schedule.triggered`, `workflow.completed`, `workflow.failed` (one
+`schedule.triggered`, `workflow.completed`, `workflow.failed`,
+`workflow.cancelled` (API 0.1.135; the body of `workflow.failed`, status `cancelled`) (one
 `WebhookEvent` case each; strings work the same). `format` decides the delivery
 body: `json` is the signed envelope (`id`, `event`, `created_at`, `data`);
 `slack`, `discord` and `teams` send the message that service's incoming webhook
@@ -544,7 +568,8 @@ The delivery must still be inside the retention window; once its row is swept th
 ### List Workers
 
 ```php
-$workers = $client->workers->list();
+$workers = $client->workers->list(['limit' => 100, 'offset' => 0]);
+// $workers->hasMore: another page follows (API 0.1.135; at most 100 per page)
 ```
 
 ### Get Worker
@@ -573,13 +598,11 @@ $registration = $client->workers->register([
 // $registration->heartbeatIntervalSecs
 ```
 
-**Worker ids are one namespace shared by every Spooled customer, so a `workerId` must be unique to you:** a fixed name such as `worker-1` or `emails-worker-01`, or a bare hostname, may already belong to another organization, and registration then fails with `HTTP 409` (`ConflictError`, "This worker_id cannot be used").
+Worker ids belong to your organization (API 0.1.134 or later; before that, all customers shared them).
 
-A stable `workerId` (1-128 chars, `[A-Za-z0-9._-]`) makes registration an upsert, so a restarting process reuses the row it already owns, and re-registering an id you own is not charged against the plan worker cap. Build it from a prefix, the hostname and a random suffix generated once and kept in your deployment config (`'myapp-' . gethostname() . '-' . bin2hex(random_bytes(4))`, run once) - never a bare hostname, process number or ordinal, a PID, or a UUID generated at every start.
+A stable `workerId` (1-128 chars, `[A-Za-z0-9._-]`) makes registration an upsert, so a restarting process reuses the row it already owns, and re-registering an id you own is not charged against the plan worker cap. Processes that run at the same time need different ids; never use a PID or a UUID generated at every start.
 
-Omit `workerId` and the server mints a UUID instead, as before. Each restart then leaves the previous row holding a worker-cap slot until the stale-worker reaper clears it about two minutes later, which is enough for a crash-looping worker on a tight plan to quota itself out of registering.
-
-An id owned by a different organization is rejected with `HTTP 409` (`ConflictError`).
+Omit `workerId` and the server mints a UUID instead, as before. Each restart then leaves the previous row holding a worker-cap slot until it has been silent for 90 seconds (two minutes before API 0.1.135), which is enough for a crash-looping worker on a tight plan to quota itself out of registering.
 
 ### Heartbeat
 

@@ -37,7 +37,30 @@ final readonly class Schedule
         public int $timeoutSeconds = 300,
         /** Tags applied to jobs this schedule creates. Any JSON (`schedules.tags`). */
         public mixed $tags = null,
+        /**
+         * How the last run went: "running" (its job has not ended), "success", or
+         * "failed" (the job was dead-lettered or cancelled, or the run could not
+         * create one). Null for a schedule that never ran, and from a server
+         * older than 0.1.135.
+         */
+        public ?string $lastRunStatus = null,
+        /** @var list<string> Properties that hold a default, see wasSent() */
+        private array $notSent = [],
     ) {
+    }
+
+    /**
+     * Whether the API's answer had this property. False means that it holds a
+     * default which says nothing about the schedule, as `$maxRetries` does on
+     * the result of `create()` when the request did not set it: use `get()`.
+     * Values that `create()` takes over from the request count as sent.
+     *
+     * Known for `payload`, `priority`, `maxRetries`, `timeoutSeconds`,
+     * `runCount` and `failedCount`; true for every other property.
+     */
+    public function wasSent(string $property): bool
+    {
+        return !in_array($property, $this->notSent, true);
     }
 
     /**
@@ -51,6 +74,20 @@ final readonly class Schedule
         // is_active=true means NOT paused, is_active=false means paused
         $isActive = $data['is_active'] ?? $data['isActive'] ?? null;
         $paused = isset($isActive) ? !$isActive : (bool) ($data['paused'] ?? false);
+
+        $notSent = [];
+        foreach ([
+            'payload' => ['payload', 'payload_template', 'payloadTemplate'],
+            'priority' => ['priority'],
+            'maxRetries' => ['max_retries', 'maxRetries'],
+            'timeoutSeconds' => ['timeout_seconds', 'timeoutSeconds'],
+            'runCount' => ['run_count', 'runCount'],
+            'failedCount' => ['failed_count', 'failedCount'],
+        ] as $property => $keys) {
+            if (array_intersect_key($data, array_flip($keys)) === []) {
+                $notSent[] = $property;
+            }
+        }
 
         return new self(
             id: (string) ($data['id'] ?? ''),
@@ -84,6 +121,9 @@ final readonly class Schedule
                 : (isset($data['updatedAt']) ? (string) $data['updatedAt'] : null),
             timeoutSeconds: (int) ($data['timeout_seconds'] ?? $data['timeoutSeconds'] ?? 300),
             tags: array_key_exists('tags', $data) ? $data['tags'] : null,
+            lastRunStatus: isset($data['last_run_status']) ? (string) $data['last_run_status']
+                : (isset($data['lastRunStatus']) ? (string) $data['lastRunStatus'] : null),
+            notSent: $notSent,
         );
     }
 }

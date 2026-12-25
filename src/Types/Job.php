@@ -67,7 +67,22 @@ final readonly class Job
         public ?string $jobType = null,
         /** Job timeout in seconds (API `timeout_seconds`; required on GET). */
         public int $timeoutSeconds = 300,
+        /** @var list<string> Properties that hold a default, see wasSent() */
+        private array $notSent = [],
     ) {
+    }
+
+    /**
+     * Whether the API's answer had this property. False means that it holds a
+     * default which says nothing about the job, as `$payload` (`[]`) does on a
+     * job from a list: use `get()`.
+     *
+     * Known for `payload`, `priority`, `retryCount`, `maxRetries` and
+     * `timeoutSeconds`; true for every other property.
+     */
+    public function wasSent(string $property): bool
+    {
+        return !in_array($property, $this->notSent, true);
     }
 
     /**
@@ -77,6 +92,19 @@ final readonly class Job
      */
     public static function fromArray(array $data): self
     {
+        $notSent = [];
+        foreach ([
+            'payload' => ['payload'],
+            'priority' => ['priority'],
+            'retryCount' => ['retryCount', 'retry_count', 'attempt'],
+            'maxRetries' => ['maxRetries', 'max_retries'],
+            'timeoutSeconds' => ['timeoutSeconds', 'timeout_seconds'],
+        ] as $property => $keys) {
+            if (array_intersect_key($data, array_flip($keys)) === []) {
+                $notSent[] = $property;
+            }
+        }
+
         return new self(
             id: (string) ($data['id'] ?? ''),
             queueName: (string) ($data['queueName'] ?? $data['queue'] ?? ''),
@@ -113,6 +141,7 @@ final readonly class Job
                 : (isset($data['lease_id']) ? (string) $data['lease_id'] : null),
             jobType: self::jobTypeFrom($data),
             timeoutSeconds: (int) ($data['timeoutSeconds'] ?? $data['timeout_seconds'] ?? 300),
+            notSent: $notSent,
         );
     }
 

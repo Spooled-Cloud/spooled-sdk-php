@@ -41,7 +41,7 @@ class HttpClient
      * the lease ends, and an open breaker used to throw away the result of a
      * finished job, which then ran a second time.
      */
-    private const LEASE_CALLS = '~^(?:jobs/[^/]+/(?:complete|fail|heartbeat)|workers/[^/]+/heartbeat)$~';
+    private const LEASE_CALLS = '~^(?:jobs/[^/]+/(?:complete|fail|heartbeat|release)|workers/[^/]+/heartbeat)$~';
 
     /**
      * A worker sends it all the time, so it goes over the open connection. If cURL
@@ -146,6 +146,20 @@ class HttpClient
         bool $forceRetry = false,
     ): array {
         return $this->request('POST', $path, $body, $query, $headers, $skipApiPrefix, $forceRetry);
+    }
+
+    /**
+     * A POST that is sent once and takes at most this many seconds, for a
+     * caller with a deadline.
+     *
+     * @internal
+     *
+     * @param array<string, mixed> $body
+     * @return array<string, mixed>
+     */
+    public function postWithin(string $path, array $body, float $seconds): array
+    {
+        return $this->request('POST', $path, $body, timeout: $seconds);
     }
 
     /**
@@ -357,6 +371,7 @@ class HttpClient
         array $headers = [],
         bool $skipApiPrefix = false,
         bool $forceRetry = false,
+        ?float $timeout = null,
     ): array {
         $url = $this->buildUrl($path, $skipApiPrefix);
         $allHeaders = $this->buildHeaders($headers);
@@ -368,6 +383,10 @@ class HttpClient
         $options = [RequestOptions::HEADERS => $allHeaders];
         if ($body !== null) {
             $options[RequestOptions::BODY] = $this->encodeBody($body);
+        }
+        if ($timeout !== null) {
+            $options[RequestOptions::TIMEOUT] = min($timeout, $this->options->requestTimeout);
+            $options[RequestOptions::CONNECT_TIMEOUT] = min($timeout, $this->options->connectTimeout);
         }
         if ($query !== []) {
             $options[RequestOptions::QUERY] = Casing::keysToSnakeCase(self::datesToText($query));

@@ -23,7 +23,7 @@ class QueueServiceClient extends \Grpc\BaseStub {
      * @param \Spooled\V1\EnqueueRequest $argument input argument
      * @param array $metadata metadata
      * @param array $options call options
-     * @return \Grpc\UnaryCall
+     * @return \Grpc\UnaryCall<\Spooled\V1\EnqueueResponse>
      */
     public function Enqueue(\Spooled\V1\EnqueueRequest $argument,
       $metadata = [], $options = []) {
@@ -38,7 +38,7 @@ class QueueServiceClient extends \Grpc\BaseStub {
      * @param \Spooled\V1\DequeueRequest $argument input argument
      * @param array $metadata metadata
      * @param array $options call options
-     * @return \Grpc\UnaryCall
+     * @return \Grpc\UnaryCall<\Spooled\V1\DequeueResponse>
      */
     public function Dequeue(\Spooled\V1\DequeueRequest $argument,
       $metadata = [], $options = []) {
@@ -53,7 +53,7 @@ class QueueServiceClient extends \Grpc\BaseStub {
      * @param \Spooled\V1\CompleteRequest $argument input argument
      * @param array $metadata metadata
      * @param array $options call options
-     * @return \Grpc\UnaryCall
+     * @return \Grpc\UnaryCall<\Spooled\V1\CompleteResponse>
      */
     public function Complete(\Spooled\V1\CompleteRequest $argument,
       $metadata = [], $options = []) {
@@ -68,7 +68,7 @@ class QueueServiceClient extends \Grpc\BaseStub {
      * @param \Spooled\V1\FailRequest $argument input argument
      * @param array $metadata metadata
      * @param array $options call options
-     * @return \Grpc\UnaryCall
+     * @return \Grpc\UnaryCall<\Spooled\V1\FailResponse>
      */
     public function Fail(\Spooled\V1\FailRequest $argument,
       $metadata = [], $options = []) {
@@ -83,7 +83,7 @@ class QueueServiceClient extends \Grpc\BaseStub {
      * @param \Spooled\V1\RenewLeaseRequest $argument input argument
      * @param array $metadata metadata
      * @param array $options call options
-     * @return \Grpc\UnaryCall
+     * @return \Grpc\UnaryCall<\Spooled\V1\RenewLeaseResponse>
      */
     public function RenewLease(\Spooled\V1\RenewLeaseRequest $argument,
       $metadata = [], $options = []) {
@@ -94,11 +94,26 @@ class QueueServiceClient extends \Grpc\BaseStub {
     }
 
     /**
+     * Give a claimed job back, for a worker that stops. No retry is counted.
+     * @param \Spooled\V1\ReleaseRequest $argument input argument
+     * @param array $metadata metadata
+     * @param array $options call options
+     * @return \Grpc\UnaryCall<\Spooled\V1\ReleaseResponse>
+     */
+    public function Release(\Spooled\V1\ReleaseRequest $argument,
+      $metadata = [], $options = []) {
+        return $this->_simpleRequest('/spooled.v1.QueueService/Release',
+        $argument,
+        ['\Spooled\V1\ReleaseResponse', 'decode'],
+        $metadata, $options);
+    }
+
+    /**
      * Get job status
      * @param \Spooled\V1\GetJobRequest $argument input argument
      * @param array $metadata metadata
      * @param array $options call options
-     * @return \Grpc\UnaryCall
+     * @return \Grpc\UnaryCall<\Spooled\V1\GetJobResponse>
      */
     public function GetJob(\Spooled\V1\GetJobRequest $argument,
       $metadata = [], $options = []) {
@@ -113,7 +128,7 @@ class QueueServiceClient extends \Grpc\BaseStub {
      * @param \Spooled\V1\GetQueueStatsRequest $argument input argument
      * @param array $metadata metadata
      * @param array $options call options
-     * @return \Grpc\UnaryCall
+     * @return \Grpc\UnaryCall<\Spooled\V1\GetQueueStatsResponse>
      */
     public function GetQueueStats(\Spooled\V1\GetQueueStatsRequest $argument,
       $metadata = [], $options = []) {

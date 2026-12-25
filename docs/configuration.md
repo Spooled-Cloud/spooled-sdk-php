@@ -1,6 +1,6 @@
 # Configuration Guide
 
-This guide documents the configuration surface in Spooled PHP SDK 1.8.0.
+This guide documents the configuration surface in Spooled PHP SDK 1.9.0.
 
 ## Client Configuration
 
@@ -48,7 +48,7 @@ $client = new SpooledClient(new ClientOptions(
 ));
 ```
 
-The default `User-Agent` is `spooled-php/1.8.0`, derived from `Spooled\Version::VERSION`.
+The default `User-Agent` is `spooled-php/1.9.0`, derived from `Spooled\Version::VERSION`.
 
 `baseUrl` may have a path (`https://example.com/spooled`), with or without a slash at the end; the client adds `/api/v1` unless it is there. Redirects are not followed: an answer with a 3xx status is a `SpooledError` with `errorCode` `REDIRECT` that names the target. Set `baseUrl` to the final address of the API, with `https://`.
 

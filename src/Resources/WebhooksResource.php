@@ -41,7 +41,7 @@ final class WebhooksResource extends BaseResource
      * `job.completed`, `job.failed`, `job.cancelled`, `job.deadlettered`,
      * `job.retried`, `queue.paused`, `queue.resumed`, `worker.registered`,
      * `worker.deregistered`, `schedule.triggered`, `workflow.completed`,
-     * `workflow.failed`), optional `secret`, `enabled`, and `format`
+     * `workflow.failed`, `workflow.cancelled`), optional `secret`, `enabled`, and `format`
      * ({@see WebhookFormat}: `json` (default), `slack`, `discord` or `teams`).
      * An unknown event or format is a 400 (ValidationError).
      *

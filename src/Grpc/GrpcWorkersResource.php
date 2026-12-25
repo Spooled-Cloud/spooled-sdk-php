@@ -23,9 +23,8 @@ final class GrpcWorkersResource
      * `concurrency` (or `maxConcurrency`), `metadata` (string map) and the
      * optional stable `workerId` (1-128 characters of letters, digits, `-`,
      * `_`, `.`). Registering again with the same `workerId` updates that worker
-     * instead of adding one; an id another organization uses is ALREADY_EXISTS.
-     * Worker ids are global across all organizations, so a fixed name or a bare
-     * hostname may already be taken: omit `workerId` to get a generated one.
+     * instead of adding one. Worker ids belong to your organization (API 0.1.134
+     * or later); omit `workerId` to get a generated one.
      *
      * @param array<string, mixed> $params
      * @return array<string, mixed>

@@ -5,15 +5,13 @@ declare(strict_types=1);
 namespace Spooled\Util;
 
 /**
- * Normalises the `error` text sent to `POST /jobs/{id}/fail`.
- *
- * The API rejects an empty or over-long message with a 400, which used to leave
- * the job in `processing` (and the real error lost) until its lease expired.
+ * Prepares the `error` text sent to `POST /jobs/{id}/fail` as the API stores it:
+ * never empty, and cut at 4096 bytes.
  */
 final class FailureText
 {
-    /** Longest message the API accepts, in characters. */
-    public const MAX_LENGTH = 2048;
+    /** Longest message the API stores, in bytes of UTF-8. */
+    public const MAX_LENGTH = 4096;
 
     /** Used when the handler failed without saying why. */
     public const DEFAULT_MESSAGE = 'Job failed';
@@ -26,8 +24,8 @@ final class FailureText
     }
 
     /**
-     * Return a message the API will accept: never empty, valid UTF-8, at most
-     * {@see self::MAX_LENGTH} characters (cut on a character boundary, never
+     * Return the message as the API will store it: never empty, valid UTF-8, at
+     * most {@see self::MAX_LENGTH} bytes (cut on a character boundary, never
      * mid-way through a multi-byte sequence), and without NUL characters, which
      * the API's database cannot store. PHP puts one into the name of an
      * anonymous class.
@@ -70,12 +68,17 @@ final class FailureText
         return $clean !== false ? $clean : '';
     }
 
+    /** At most $max bytes of valid UTF-8, ending with a whole character. */
     private static function slice(string $text, int $max): string
     {
-        if (function_exists('mb_substr')) {
-            return mb_substr($text, 0, $max, 'UTF-8');
+        if (strlen($text) <= $max) {
+            return $text;
+        }
+        // Step back over the continuation bytes of the character at the limit.
+        while ($max > 0 && (ord($text[$max]) & 0xC0) === 0x80) {
+            $max--;
         }
 
-        return preg_match('/^.{0,' . $max . '}/us', $text, $match) === 1 ? $match[0] : $text;
+        return substr($text, 0, $max);
     }
 }

@@ -28,11 +28,9 @@ $worker = new SpooledWorker($client, new WorkerConfig(
     queueName: 'example-queue',
     pollInterval: 1000,  // 1 second (ms)
     leaseDuration: 30,   // seconds; renewed while the handler runs
-    // Worker ids are global across all Spooled customers, so a fixed id such
-    // as 'example-worker-01' may already be taken (409). Unset, the server
-    // generates a unique one. To keep one id across restarts, set
-    // SPOOLED_WORKER_ID to an id only you use (prefix + hostname + a random
-    // suffix generated once).
+    // Worker ids belong to your organization, and processes that run at the
+    // same time need different ones. Unset, the server generates a unique one.
+    // To keep one id across restarts, set SPOOLED_WORKER_ID.
     workerId: getenv('SPOOLED_WORKER_ID') ?: null,
 ));
 

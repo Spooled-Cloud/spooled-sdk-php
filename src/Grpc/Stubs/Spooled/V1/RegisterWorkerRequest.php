@@ -53,7 +53,7 @@ class RegisterWorkerRequest extends \Google\Protobuf\Internal\Message
      * server updates that worker instead of adding one, so a restarting worker
      * does not count twice against the plan's worker limit. Omitted or empty:
      * the server assigns a new id. 1-128 characters: letters, digits, `-`,
-     * `_`, `.`. An id another organization already uses returns ALREADY_EXISTS.
+     * `_`, `.`. Unique within your organization.
      *
      * Generated from protobuf field <code>optional string worker_id = 7;</code>
      */
@@ -80,7 +80,7 @@ class RegisterWorkerRequest extends \Google\Protobuf\Internal\Message
      *           server updates that worker instead of adding one, so a restarting worker
      *           does not count twice against the plan's worker limit. Omitted or empty:
      *           the server assigns a new id. 1-128 characters: letters, digits, `-`,
-     *           `_`, `.`. An id another organization already uses returns ALREADY_EXISTS.
+     *           `_`, `.`. Unique within your organization.
      * }
      */
     public function __construct($data = null)
@@ -242,7 +242,7 @@ class RegisterWorkerRequest extends \Google\Protobuf\Internal\Message
      * server updates that worker instead of adding one, so a restarting worker
      * does not count twice against the plan's worker limit. Omitted or empty:
      * the server assigns a new id. 1-128 characters: letters, digits, `-`,
-     * `_`, `.`. An id another organization already uses returns ALREADY_EXISTS.
+     * `_`, `.`. Unique within your organization.
      *
      * Generated from protobuf field <code>optional string worker_id = 7;</code>
      * @return string
@@ -267,7 +267,7 @@ class RegisterWorkerRequest extends \Google\Protobuf\Internal\Message
      * server updates that worker instead of adding one, so a restarting worker
      * does not count twice against the plan's worker limit. Omitted or empty:
      * the server assigns a new id. 1-128 characters: letters, digits, `-`,
-     * `_`, `.`. An id another organization already uses returns ALREADY_EXISTS.
+     * `_`, `.`. Unique within your organization.
      *
      * Generated from protobuf field <code>optional string worker_id = 7;</code>
      * @param string $var

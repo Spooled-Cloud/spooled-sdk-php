@@ -6,6 +6,7 @@ namespace Spooled\Resources;
 
 use Spooled\Types\Worker;
 use Spooled\Types\WorkerList;
+use Spooled\Util\ListQuery;
 use Spooled\Util\PathSegment;
 
 /**
@@ -16,16 +17,20 @@ final class WorkersResource extends BaseResource
     /**
      * List workers.
      *
-     * The API returns the 100 seen last and has no filters or paging: `$params`
-     * change nothing.
+     * A page of at most 100, those that report first. `$result->hasMore` says
+     * whether another page follows (`offset`). A server older than 0.1.135 has no
+     * paging: it returns the 100 seen last, whatever `$params` say.
      *
-     * @param array<string, mixed> $params
+     * @param array<string, mixed> $params {limit?, offset?}
      */
     public function list(array $params = []): WorkerList
     {
         $response = $this->httpClient->get('workers', $params);
 
-        return WorkerList::fromArray($response);
+        return WorkerList::fromArray(
+            $response,
+            ListQuery::hasMore($this->httpClient->getLastResponseHeader('X-Has-More')),
+        );
     }
 
     /**
@@ -34,18 +39,14 @@ final class WorkersResource extends BaseResource
      * Accepted keys: `queueName`, `hostname`, `maxConcurrency`, `workerType`,
      * `version`, `metadata`, and the optional `workerId`.
      *
-     * `workerId` is 1-128 characters from `[A-Za-z0-9._-]`. Worker ids are
-     * global across all Spooled organizations, so it must be unique to you: a
-     * fixed name or a bare hostname may already be taken (HTTP 409). Supplying
-     * a stable value unique to you (a prefix, the hostname and a random suffix
-     * generated once; never a PID or a fresh UUID) makes registration an upsert, so a restarting worker reuses the row it already
-     * owns; re-registering an id you own is not charged against the plan worker
-     * cap. Omit it and the server mints a UUID instead, which means every
-     * restart leaves the previous row holding a worker-cap slot until the
-     * stale-worker reaper clears it about two minutes later - enough for a
+     * `workerId` is 1-128 characters from `[A-Za-z0-9._-]`. Worker ids belong to
+     * your organization (API 0.1.134 or later). Supplying a stable value (never
+     * a PID or a fresh UUID) makes registration an upsert, so a restarting
+     * worker reuses the row it already owns; re-registering an id you own is not
+     * charged against the plan worker cap. Omit it and the server mints a UUID
+     * instead, which means every restart leaves the previous row holding a
+     * worker-cap slot until it has been silent for 90 seconds - enough for a
      * crash-looping worker on a tight plan to quota itself out of registering.
-     * An id owned by a different organization is rejected with HTTP 409
-     * (`Spooled\Errors\ConflictError`).
      *
      * @param array<string, mixed> $params
      * @return Worker Worker with heartbeatIntervalSecs field

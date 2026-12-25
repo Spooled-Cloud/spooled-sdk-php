@@ -80,6 +80,9 @@ class SpooledWorker
      */
     private const MAX_CLAIM_PER_POLL = 1;
 
+    /** How long giving back one job at a stop may take at most. */
+    private const RELEASE_TIMEOUT_SECONDS = 5.0;
+
     /** Slice used while idle so a stop request or signal is noticed promptly. */
     private const IDLE_SLICE_MICROS = 100_000;
 
@@ -317,7 +320,7 @@ class SpooledWorker
 
             // A configured worker ID makes registration an upsert, so a restart
             // reuses this worker's row instead of leaving the old one occupying
-            // a plan worker-cap slot until the stale-worker reaper clears it.
+            // a plan worker-cap slot until it has been silent for 90 seconds.
             if ($this->config->workerId !== null && $this->config->workerId !== '') {
                 $registrationParams['workerId'] = $this->config->workerId;
             }
@@ -443,20 +446,55 @@ class SpooledWorker
     private function processClaimedJobs(array $jobs): void
     {
         foreach ($jobs as $index => $job) {
-            // A job claimed before stop() was called is still ours and runs (the
-            // shutdown timeout bounds it). Beyond that, no new work starts: the
-            // rest of an over-delivered batch is left to its lease, which the
-            // server recovers.
-            if ($index > 0 && $this->state !== WorkerState::RUNNING) {
-                $skipped = count($jobs) - $index;
-                $this->logger->warning(
-                    "[SpooledWorker] Stop requested; not starting {$skipped} claimed job(s), their leases will expire",
-                );
+            // A signal that arrived with the claim answer may still be waiting.
+            $this->dispatchSignals();
 
-                return;
+            // After a stop no new work starts: a job whose handler has not begun
+            // is given back. Without a lease id that is not possible; then the
+            // first job runs and any other is left to its lease.
+            if ($this->state !== WorkerState::RUNNING) {
+                if ($job->leaseId !== null) {
+                    $this->releaseJob($job);
+
+                    continue;
+                }
+                if ($index > 0) {
+                    $this->logger->warning("[SpooledWorker] Stop requested; not starting job {$job->id}, its lease will expire");
+
+                    continue;
+                }
             }
 
             $this->processJob($job, array_slice($jobs, $index + 1));
+        }
+    }
+
+    /**
+     * Give back a claimed job that will not be run. Best effort, one attempt,
+     * within what is left of the shutdown timeout: a server that cannot release
+     * (older than 0.1.134), or that no longer counts the job as this worker's,
+     * leaves it to the end of the lease.
+     */
+    private function releaseJob(ClaimedJob $job): void
+    {
+        if (!$this->workerId) {
+            return;
+        }
+
+        $deadline = $this->shutdownDeadline();
+        $seconds = $deadline === null
+            ? self::RELEASE_TIMEOUT_SECONDS
+            : min(self::RELEASE_TIMEOUT_SECONDS, $deadline - $this->settleClock());
+        // Under a millisecond would be no timeout at all.
+        if ($seconds < 0.001) {
+            return;
+        }
+
+        try {
+            $this->client->jobs->release($job->id, ['workerId' => $this->workerId, 'leaseId' => $job->leaseId], $seconds);
+            $this->debug("Job released without being run: {$job->id}");
+        } catch (Throwable $e) {
+            $this->debug("Job {$job->id} was not released: {$e->getMessage()}");
         }
     }
 

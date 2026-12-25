@@ -350,7 +350,43 @@ final class GrpcQueueResource
     }
 
     /**
-     * Unary Complete, Fail, and RenewLease report a lost lease as
+     * Give a dequeued job back without running it: it can be claimed again at
+     * once, and no retry is counted. For a worker that stops before it has begun
+     * the job.
+     *
+     * Params: `jobId`, `workerId` and `leaseId` (the `leaseId` the dequeue
+     * returned). A lost lease, and a second release, are a
+     * {@see LeaseLostException}. A server older than 0.1.134 answers
+     * UNIMPLEMENTED, a RuntimeException with that code.
+     *
+     * @param array<string, mixed> $params
+     * @return array{success: bool}
+     * @throws LeaseLostException when the lease expired or the lease id does not match
+     */
+    public function release(array $params): array
+    {
+        $client = $this->client->getQueueClient();
+        $metadata = $this->client->getMetadata();
+
+        $request = new \Spooled\V1\ReleaseRequest();
+        $request->setJobId((string) $params['jobId']);
+        $request->setWorkerId((string) $params['workerId']);
+
+        if (isset($params['leaseId'])) {
+            $request->setLeaseId((string) $params['leaseId']);
+        }
+
+        [$response, $status] = $client->Release($request, $metadata, $this->client->getCallOptions())->wait();
+
+        $this->throwUnlessOk($status);
+
+        return [
+            'success' => $response->getSuccess(),
+        ];
+    }
+
+    /**
+     * Unary Complete, Fail, RenewLease and Release report a lost lease as
      * FAILED_PRECONDITION with the message only ("Lease expired", or the REST
      * lease-mismatch text). Those become {@see LeaseLostException}, a
      * RuntimeException subclass, so a caller can tell a lost lease apart while

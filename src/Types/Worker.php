@@ -164,7 +164,10 @@ final readonly class WorkerList
      */
     public function __construct(
         public array $workers,
+        /** Number of workers on this page; the API sends no total. */
         public int $total,
+        /** Whether another page follows (the API's `X-Has-More` header). */
+        public bool $hasMore = false,
     ) {
     }
 
@@ -172,8 +175,9 @@ final readonly class WorkerList
      * Create from API response.
      *
      * @param array<string, mixed> $data
+     * @param bool|null $hasMoreHeader The `X-Has-More` header, when the response carried it
      */
-    public static function fromArray(array $data): self
+    public static function fromArray(array $data, ?bool $hasMoreHeader = null): self
     {
         // Handle both wrapped and raw array responses.
         // Wrapped: { "workers": [...], "total": 10 }
@@ -189,6 +193,8 @@ final readonly class WorkerList
         return new self(
             workers: $workers,
             total: (int) ($data['total'] ?? count($workers)),
+            // A server without the header has no paging: a full list is all there is.
+            hasMore: $hasMoreHeader ?? false,
         );
     }
 }

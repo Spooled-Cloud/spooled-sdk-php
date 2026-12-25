@@ -1,6 +1,6 @@
 # Workers Guide
 
-This guide documents `SpooledWorker` in Spooled PHP SDK 1.8.0.
+This guide documents `SpooledWorker` in Spooled PHP SDK 1.9.0.
 
 ## Runtime Requirements
 
@@ -52,7 +52,7 @@ $config = new WorkerConfig(
     heartbeatInterval: 15000, // worker heartbeat, milliseconds (also sent while a handler runs)
     hostname: gethostname() ?: 'php-worker',
     workerType: 'php',
-    // version defaults to Spooled\Version::VERSION (1.8.0)
+    // version defaults to Spooled\Version::VERSION (1.9.0)
     metadata: ['environment' => 'production'],
     workerId: getenv('SPOOLED_WORKER_ID') ?: null, // null: server-generated (see Worker Identity)
 );
@@ -64,13 +64,13 @@ The current runtime executes its synchronous handler in the polling process, so 
 
 ## Worker Identity
 
-**Worker ids are one namespace shared by every Spooled customer, so a `workerId` must be unique to you:** a fixed name such as `worker-1` or `emails-worker-01`, or a bare hostname, may already belong to another organization, and registration then fails with `HTTP 409` (`ConflictError`, "This worker_id cannot be used"). Leave `workerId` null and the server generates a unique id.
+Worker ids belong to your organization (API 0.1.134 or later; before that, all customers shared them). Leave `workerId` null and the server generates a unique id.
 
 `workerId` is 1-128 characters from `[A-Za-z0-9._-]`. When set, `start()` sends it and registration becomes an upsert: the process reuses the row it already owns across restarts, and re-registering an id you own is not charged against the plan worker cap.
 
-Leave it null and the server mints a UUID per registration, as before. Every restart then leaves the previous row holding a worker-cap slot until the stale-worker reaper clears it about two minutes later, so a crash-looping worker on a tight plan can quota itself out of registering with `HTTP 429` (`RateLimitError`, `errorCode` `"QUOTA_EXCEEDED"`).
+Leave it null and the server mints a UUID per registration, as before. Every restart then leaves the previous row holding a worker-cap slot until it has been silent for 90 seconds (two minutes before API 0.1.135), so a crash-looping worker on a tight plan can quota itself out of registering with `HTTP 429` (`RateLimitError`, `errorCode` `"QUOTA_EXCEEDED"`).
 
-To pin one, make it unique to you and stable across restarts: a prefix, the hostname and a random suffix generated once and kept in your deployment config (`php -r "echo 'myapp-' . gethostname() . '-' . bin2hex(random_bytes(4)), PHP_EOL;"`), plus the supervisor process number or replica ordinal when one host runs several workers. Never a hostname, process number or ordinal on its own (other customers use the same ones), and never a PID or a UUID generated at every start, which defeats the upsert.
+To pin one, keep it stable across restarts and different for every process that runs at the same time (for example a name plus the supervisor process number or replica ordinal). Never a PID or a UUID generated at every start, which defeats the upsert.
 
 ## Lease Renewal and Fencing
 
@@ -82,6 +82,8 @@ For every claimed job, the worker:
 4. Includes the immutable `leaseId` from the claim on heartbeat, completion, and failure requests. The API requires it on all three (422 without it); call `jobs->complete()`/`fail()`/`heartbeat()` yourself only with the `leaseId` of the claimed job.
 5. Stops and reaps the renewal child before settling the job, preventing renewal from racing completion/failure or touching a replacement lease.
 6. Cancels the active execution and emits `error` if the lease is terminally lost.
+
+The child works with the client's credentials as they are when the job starts. An access token that `setAccessToken()` replaces while a handler runs reaches it with the next job, and a token the API refuses during a job ends that job as a lost lease. Give workers an API key, or an access token that outlives the longest job.
 
 A stale fencing token is rejected by the server (`409 LEASE_EXPIRED`), so a worker must not cache or substitute lease IDs.
 
@@ -170,7 +172,7 @@ $unsubscribe();
 
 `stop()` only records the request and returns at once, so it is safe inside a signal handler (PHP runs that handler on top of the handler that is executing, so it must not wait). Then:
 
-1. The worker stops claiming jobs. A job claimed just before the stop still runs; any further jobs of the same claim are left to their leases.
+1. The worker stops claiming jobs. A job that was claimed but not yet begun (the claim was still being answered) is given back with `release`: another worker can have it at once and no retry is counted. It raises no event. A server older than 0.1.134 cannot release, so there the job waits for the end of its lease. A job already announced with `job:claimed` runs.
 2. The running handler finishes and its result is sent: `complete` if it returned, `fail` if it threw. A handler finishing during shutdown is never dropped.
 3. If the handler is still running `shutdownTimeout` milliseconds after `stop()`, it is aborted (`Spooled\Worker\ShutdownTimeoutError`) and the job is failed with `Worker shutdown timeout`.
 4. The worker deregisters last, emits `stopped`, and `start()` returns.
@@ -247,4 +249,4 @@ environment=APP_ENV="production",SPOOLED_WORKER_ID="myapp-%(host_node_name)s-3f9
 
 Provide `SPOOLED_API_KEY` through the host environment, a secret manager, or a protected Supervisor include rather than committing it in this file. Keep `stopwaitsecs` longer than `WorkerConfig::shutdownTimeout`; after that deadline Supervisor sends `SIGKILL`, which bypasses worker deregistration and graceful cleanup.
 
-The `SPOOLED_WORKER_ID` above gives each of the four processes one stable identity that no other customer has (worker ids are global, so `spooled-worker-01` alone could already be taken); pass it to `WorkerConfig::workerId` in `worker.php`. A `SIGKILL`ed process then upserts its existing row on restart instead of registering a fresh one and leaving the un-deregistered row occupying a plan worker-cap slot until the stale-worker reaper clears it.
+The `SPOOLED_WORKER_ID` above gives each of the four processes one stable identity of its own, on every host; pass it to `WorkerConfig::workerId` in `worker.php`. A `SIGKILL`ed process then upserts its existing row on restart instead of registering a fresh one and leaving the un-deregistered row occupying a plan worker-cap slot until it has been silent for 90 seconds.

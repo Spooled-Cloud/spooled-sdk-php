@@ -546,9 +546,8 @@ final class JobsResource extends BaseResource
     /**
      * Fail a job (worker nack). Retried like {@see self::complete()}.
      *
-     * The error text is coerced to what the API accepts (never empty, at most
-     * 2048 characters); an empty or over-long message is rejected with a 400,
-     * which left the job `processing` until its lease expired.
+     * The error text is made what the API stores: never empty, and cut at 4096
+     * bytes without splitting a character.
      *
      * `leaseId` is required: pass the `leaseId` of the claimed job. The API
      * answers 422 (ValidationError) without it.
@@ -569,6 +568,32 @@ final class JobsResource extends BaseResource
 
             throw $e;
         }
+    }
+
+    /**
+     * Give a claimed job back without running it: it can be claimed again at
+     * once, and no retry is counted. For a worker that stops before it has begun
+     * the job (API 0.1.134 or later; an older server answers 404,
+     * `Spooled\Errors\NotFoundError`).
+     *
+     * `workerId` and `leaseId` are required. A lost lease, and a second release,
+     * are a 409 (`Spooled\Errors\ConflictError`). The call is retried like
+     * {@see self::complete()}, so it can end with that 409 although an earlier
+     * attempt released the job.
+     *
+     * With `$timeout` (seconds) the call is made once, without retries, and
+     * takes no longer than that.
+     *
+     * @param array<string, mixed> $params {workerId, leaseId}
+     * @return array{success: bool}
+     */
+    public function release(string $jobId, array $params, ?float $timeout = null): array
+    {
+        $path = 'jobs/' . PathSegment::id($jobId, 'job id') . '/release';
+
+        return $timeout === null
+            ? $this->httpClient->post($path, $params, forceRetry: true)
+            : $this->httpClient->postWithin($path, $params, $timeout);
     }
 
     /**
