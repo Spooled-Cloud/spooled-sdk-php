@@ -520,20 +520,23 @@ final class JobsResource extends BaseResource
      * otherwise re-run the job after its lease expires. If the answer of an
      * attempt was lost and the job turns out to be completed, that is a success.
      *
+     * With `$once` the call is made once, without retries: `SpooledWorker` repeats
+     * it itself, against the end of the lease.
+     *
      * `leaseId` is required: pass the `leaseId` of the claimed job. The API
      * answers 422 (ValidationError) without it.
      *
      * @param array<string, mixed> $params {workerId, leaseId, result?}
      * @return array{success: bool}
      */
-    public function complete(string $jobId, array $params): array
+    public function complete(string $jobId, array $params, bool $once = false): array
     {
         if (isset($params['result'])) {
             $params['result'] = JsonText::withoutNul($params['result']);
         }
 
         try {
-            return $this->httpClient->post('jobs/' . PathSegment::id($jobId, 'job id') . '/complete', $params, forceRetry: true);
+            return $this->settle($jobId, 'complete', $params, $once);
         } catch (ConflictError $e) {
             if ($this->httpClient->wasAnswerLost() && $this->wasSettledBefore($jobId, $e)) {
                 return ['success' => true];
@@ -544,7 +547,7 @@ final class JobsResource extends BaseResource
     }
 
     /**
-     * Fail a job (worker nack). Retried like {@see self::complete()}.
+     * Fail a job (worker nack). Retried like {@see self::complete()}, or sent once with `$once`.
      *
      * The error text is made what the API stores: never empty, and cut at 4096
      * bytes without splitting a character.
@@ -555,12 +558,12 @@ final class JobsResource extends BaseResource
      * @param array<string, mixed> $params {workerId, leaseId, error}
      * @return array{success: bool, error?: string}
      */
-    public function fail(string $jobId, array $params): array
+    public function fail(string $jobId, array $params, bool $once = false): array
     {
         $params['error'] = FailureText::coerce(isset($params['error']) ? (string) $params['error'] : null);
 
         try {
-            return $this->httpClient->post('jobs/' . PathSegment::id($jobId, 'job id') . '/fail', $params, forceRetry: true);
+            return $this->settle($jobId, 'fail', $params, $once);
         } catch (ConflictError|NotFoundError $e) {
             if ($this->httpClient->wasAnswerLost() && $this->wasSettledBefore($jobId, $e, $params['error'])) {
                 return ['success' => true];
@@ -568,6 +571,19 @@ final class JobsResource extends BaseResource
 
             throw $e;
         }
+    }
+
+    /**
+     * @param array<string, mixed> $params
+     * @return array<string, mixed>
+     */
+    private function settle(string $jobId, string $verb, array $params, bool $once): array
+    {
+        $path = 'jobs/' . PathSegment::id($jobId, 'job id') . "/{$verb}";
+
+        return $once
+            ? $this->httpClient->postOnce($path, $params)
+            : $this->httpClient->post($path, $params, forceRetry: true);
     }
 
     /**

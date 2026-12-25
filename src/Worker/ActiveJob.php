@@ -16,6 +16,8 @@ final class ActiveJob
         public readonly ClaimedJob $job,
         public readonly DateTimeImmutable $startedAt,
         public bool $cancelled = false,
+        /** When (Unix time) the lease ends: one lease length after the claim or the last renewal */
+        public ?float $leaseEndsAt = null,
     ) {
     }
 }

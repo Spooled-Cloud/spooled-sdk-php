@@ -38,7 +38,11 @@ final readonly class WorkerConfig
         public int $pollInterval = self::DEFAULT_POLL_INTERVAL,
         /** Lease duration in seconds, 5 to 3600 */
         public int $leaseDuration = self::DEFAULT_LEASE_DURATION,
-        /** Heartbeat fraction of lease duration */
+        /**
+         * The lease of a running job is renewed after this share of it. The worker
+         * counts anything above 0.9 as 0.9, and renews at least two seconds
+         * before the end of the lease (a fifth of it for one under 10 seconds).
+         */
         public float $heartbeatFraction = self::DEFAULT_HEARTBEAT_FRACTION,
         /**
          * Milliseconds the running handler may keep going after stop() before it

@@ -60,6 +60,17 @@ final class CallbackHttpClient extends HttpClient
         return ($this->responder)($path, $body);
     }
 
+    /** @var list<string> Paths of the calls made without the client's own retries */
+    public array $once = [];
+
+    /** @return array<string, mixed> */
+    public function postOnce(string $path, array $body): array
+    {
+        $this->once[] = $path;
+
+        return ($this->responder)($path, $body);
+    }
+
     /** @var list<float> Time limits of the calls made with one */
     public array $limits = [];
 
@@ -684,7 +695,7 @@ final class SpooledWorkerTest extends TestCase
     #[Test]
     public function package_version_is_the_default_http_and_worker_version(): void
     {
-        $this->assertSame('1.9.1', Version::VERSION);
+        $this->assertSame('1.9.2', Version::VERSION);
         $this->assertSame(Version::USER_AGENT, ClientOptions::DEFAULT_USER_AGENT);
     }
 
@@ -1482,12 +1493,157 @@ final class SpooledWorkerTest extends TestCase
 
         // 1, 2, 4 ... 30 seconds apart, and once more just before the end.
         $this->assertEqualsWithDelta([0.0, 1.0, 3.0, 7.0, 15.0, 31.0, 61.0], array_slice($attempts, 0, 7), 0.01);
-        $this->assertEqualsWithDelta(299.0, end($attempts), 0.01);
+        $this->assertEqualsWithDelta(299.5, end($attempts), 0.01);
         $this->assertGreaterThan(20, count($worker->heartbeats));
         foreach ($worker->heartbeats as [$at, $limit]) {
             // Never at the cost of the next attempt.
             $next = min(array_filter($attempts, static fn (float $attempt): bool => $attempt > $at));
             $this->assertLessThanOrEqual($next + 0.01, $at + $limit);
+        }
+    }
+
+    #[Test]
+    #[RequiresPhpExtension('pcntl')]
+    #[RequiresPhpExtension('posix')]
+    public function the_last_attempt_comes_before_the_end_of_the_lease_not_one_lease_after_the_handler(): void
+    {
+        $attempts = [];
+        // The API is back 0.7 s before the lease ends, and refuses the job after its end.
+        $worker = $this->createWorker(['leaseDuration' => 10], static function (string $path) use (&$attempts, &$worker): array {
+            if ($path !== 'jobs/job-123/complete') {
+                return ['success' => true, 'id' => 'job-123', 'status' => 'pending'];
+            }
+            $attempts[] = $worker->clock;
+
+            return match (true) {
+                $worker->clock < 9.3 => throw new NetworkError('refused'),
+                $worker->clock >= 10.0 => throw new ConflictError('Lease expired', 'LEASE_EXPIRED'),
+                default => ['success' => true],
+            };
+        });
+        $worker->clock = 0.0;
+        $worker->process(static function () use (&$worker): string {
+            $worker->clock = 3.0;
+
+            return 'done';
+        });
+
+        $this->invokePrivate($worker, 'processJob', $this->claimedJob('lease-1'));
+
+        $this->assertEqualsWithDelta([3.0, 4.0, 6.0, 9.5], $attempts, 0.01);
+        $this->assertSame(1, $worker->getCompletedJobs());
+    }
+
+    #[Test]
+    public function the_client_does_not_retry_an_acknowledgement_that_the_worker_repeats(): void
+    {
+        $http = static function (TestSpooledWorker $worker): CallbackHttpClient {
+            $client = (new ReflectionClass(SpooledWorker::class))->getProperty('client')->getValue($worker);
+            $http = (new ReflectionClass(BaseResource::class))->getProperty('httpClient')->getValue($client->jobs);
+            self::assertInstanceOf(CallbackHttpClient::class, $http);
+
+            return $http;
+        };
+
+        // Its pauses would jump over the end of the lease.
+        [$worker] = $this->settleWith('complete', [new NetworkError('refused'), ['success' => true]]);
+        $this->assertSame(['jobs/job-123/complete', 'jobs/job-123/complete'], $http($worker)->once);
+        [$worker] = $this->settleWith('fail', [new NetworkError('refused'), ['success' => true]]);
+        $this->assertSame(['jobs/job-123/fail', 'jobs/job-123/fail'], $http($worker)->once);
+
+        // No time is left after the shutdown timeout: the client's few retries are all there is.
+        $worker = $this->createWorker(['shutdownTimeout' => 1000]);
+        $worker->clock = 0.0;
+        $this->markRunning($worker);
+        $worker->stop();
+        $worker->clock = 1.0;
+        $this->invokePrivate($worker, 'failJob', $this->claimedJob('lease-1'), 'Worker shutdown timeout');
+        $this->assertSame(['jobs/job-123/fail'], $this->postedPaths());
+        $this->assertSame([], $http($worker)->once);
+    }
+
+    #[Test]
+    #[RequiresPhpExtension('pcntl')]
+    #[RequiresPhpExtension('posix')]
+    public function a_renewal_moves_the_end_of_the_lease_that_an_acknowledgement_waits_for(): void
+    {
+        $renewals = tempnam(sys_get_temp_dir(), 'spooled-heartbeats-');
+        $this->assertNotFalse($renewals);
+
+        try {
+            $calls = 0;
+            $leaseEndsAt = null;
+            $worker = $this->createWorker(
+                ['leaseDuration' => 5, 'heartbeatFraction' => 0.02],
+                static function (string $path) use ($renewals, &$worker, &$leaseEndsAt, &$calls): array {
+                    if (str_ends_with($path, '/heartbeat')) {
+                        // Three renewals get through, those after them do not.
+                        if (count((array) file($renewals)) >= 3) {
+                            throw new NetworkError('refused');
+                        }
+                        file_put_contents($renewals, microtime(true) . "\n", FILE_APPEND);
+                    } elseif (str_ends_with($path, '/complete')) {
+                        $calls++;
+                        $active = (new ReflectionClass(SpooledWorker::class))->getProperty('activeJobs')->getValue($worker);
+                        $leaseEndsAt = $active['job-123']->leaseEndsAt;
+                    }
+
+                    return ['success' => true];
+                },
+            );
+            $worker->process(function () use ($renewals): string {
+                $this->waitForLines($renewals, 3);
+                usleep(400_000);
+
+                return 'done';
+            });
+
+            $this->invokePrivate($worker, 'processJob', $this->claimedJob('lease-1'));
+
+            $renewedAt = array_map(floatval(...), (array) file($renewals, FILE_IGNORE_NEW_LINES));
+            $this->assertCount(3, $renewedAt);
+            $this->assertEqualsWithDelta($renewedAt[2] + 5.0, $leaseEndsAt, 0.1);
+            $this->assertSame(1, $calls);
+            $this->assertSame(1, $worker->getCompletedJobs());
+        } finally {
+            @unlink($renewals);
+        }
+    }
+
+    #[Test]
+    #[RequiresPhpExtension('pcntl')]
+    #[RequiresPhpExtension('posix')]
+    public function a_lease_is_renewed_in_time_whatever_the_heartbeat_fraction(): void
+    {
+        $renewals = tempnam(sys_get_temp_dir(), 'spooled-heartbeats-');
+        $this->assertNotFalse($renewals);
+
+        try {
+            $worker = $this->createWorker(
+                ['leaseDuration' => 5, 'heartbeatFraction' => 0.99],
+                static function (string $path) use ($renewals): array {
+                    if (str_ends_with($path, '/heartbeat')) {
+                        file_put_contents($renewals, "renewed\n", FILE_APPEND);
+                    }
+
+                    return ['success' => true];
+                },
+            );
+            $worker->process(static function (): string {
+                $until = microtime(true) + 5.2;
+                while (microtime(true) < $until) {
+                    usleep(20_000);
+                }
+
+                return 'done';
+            });
+
+            $this->invokePrivate($worker, 'processJob', $this->claimedJob('lease-1'));
+
+            $this->assertSame("renewed\n", file_get_contents($renewals));
+            $this->assertSame(1, $worker->getCompletedJobs());
+        } finally {
+            @unlink($renewals);
         }
     }
 
@@ -1519,7 +1675,7 @@ final class SpooledWorkerTest extends TestCase
         foreach ([SpooledError::fromResponse(502, '<html>'), SpooledError::fromResponse(404, '404 page not found'), new NetworkError('reset'), new RateLimitError('slow down')] as $outage) {
             [$worker, $attempts] = $this->settleInVain($outage, true, ['leaseDuration' => 300]);
 
-            $this->assertEqualsWithDelta(299.0, end($attempts), 0.01);
+            $this->assertEqualsWithDelta(299.5, end($attempts), 0.01);
             $this->assertSame(0, $worker->getFailedJobs());
         }
     }
@@ -1603,7 +1759,7 @@ final class SpooledWorkerTest extends TestCase
         [, $events, $elapsed] = $this->settleWith('complete', [new ServerError('busy', 503, retryAfter: 3600.0), ['success' => true]]);
 
         $this->assertSame(['job:completed'], $events);
-        $this->assertEqualsWithDelta(4.0, $elapsed, 0.01);
+        $this->assertEqualsWithDelta(4.5, $elapsed, 0.01);
     }
 
     #[Test]
@@ -1613,7 +1769,7 @@ final class SpooledWorkerTest extends TestCase
 
         $this->assertSame(['error'], $events);
         $this->assertSame(0, $worker->getCompletedJobs());
-        $this->assertEqualsWithDelta(4.0, $elapsed, 0.01);
+        $this->assertEqualsWithDelta(4.5, $elapsed, 0.01);
     }
 
     #[Test]

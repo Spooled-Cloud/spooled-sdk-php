@@ -69,6 +69,9 @@ class SpooledWorker
 
     private const MAX_RENEWAL_SAFETY_SECONDS = 1.0;
 
+    /** A lease is renewed after this share of it at the latest, whatever `heartbeatFraction` says. */
+    private const MAX_RENEWAL_FRACTION = 0.9;
+
     private const CHILD_STOP_GRACE_SECONDS = 0.25;
 
     private const CHILD_WAIT_POLL_MICROS = 10_000;
@@ -101,11 +104,17 @@ class SpooledWorker
 
     private const SETTLE_MAX_RETRY_SECONDS = 30.0;
 
+    /** The last acknowledgement is sent this long (seconds) before the lease ends. */
+    private const SETTLE_LEASE_MARGIN_SECONDS = 0.5;
+
     /** An acknowledgement that the API fails for this long while it accepts other calls is given up. */
     private const SETTLE_GIVE_UP_SECONDS = 60.0;
 
     /** Longest time limit of a worker heartbeat sent while an acknowledgement waits. */
     private const MAX_HEARTBEAT_BUDGET_SECONDS = 5.0;
+
+    /** Length of a packed double. */
+    private const LEASE_END_BYTES = 8;
 
     private const MIN_POLL_INTERVAL_MILLIS = 100;
 
@@ -161,6 +170,20 @@ class SpooledWorker
     private mixed $previousAlarmHandler = null;
 
     private ?int $leaseRenewalPid = null;
+
+    /**
+     * How the renewal child tells the parent until when the lease now runs: it
+     * writes to the second stream, the parent reads from the first.
+     *
+     * @var array{resource, resource}|null
+     */
+    private ?array $leaseEndStreams = null;
+
+    /** The job whose lease the renewal child extends. */
+    private ?ActiveJob $leaseRenewalJob = null;
+
+    /** In the renewal child: an earlier message is still in the stream. */
+    private bool $leaseEndReported = false;
 
     /** @var array<int, true> */
     private array $unreapedRenewalPids = [];
@@ -505,12 +528,13 @@ class SpooledWorker
      */
     private function processJob(ClaimedJob $job, array $pendingJobs = []): void
     {
+        $leaseEndsAt = $this->settleClock() + $this->config->leaseDuration;
         $this->emit(WorkerEvent::JOB_CLAIMED->value, [
             'jobId' => $job->id,
             'queueName' => $job->queueName,
         ]);
 
-        $activeJob = new ActiveJob($job, new DateTimeImmutable());
+        $activeJob = new ActiveJob($job, new DateTimeImmutable(), leaseEndsAt: $leaseEndsAt);
         $this->activeJobs[$job->id] = $activeJob;
 
         $this->emit(WorkerEvent::JOB_STARTED->value, [
@@ -658,7 +682,7 @@ class SpooledWorker
                 $params['leaseId'] = $job->leaseId;
             }
 
-            $this->settle($job, fn (): array => $this->client->jobs->complete($job->id, $params), $params);
+            $this->settle($job, fn (bool $once): array => $this->client->jobs->complete($job->id, $params, $once), $params);
 
             $this->completedJobs++;
             $this->emit(WorkerEvent::JOB_COMPLETED->value, [
@@ -697,29 +721,40 @@ class SpooledWorker
      *
      * An API that restarts just when a job ends must not cost the result: one
      * call with its retries gives up after a few seconds, long before the lease
-     * ends. The lease was renewed at the latest when the handler ended, so it is
-     * over one lease length later. Until then the API decides, because every
-     * attempt carries the lease id. Once stop() was called, the shutdown timeout
-     * bounds this too.
+     * ends. Until then the API decides, because every attempt carries the lease
+     * id. The lease ends one lease length after the claim or the last renewal,
+     * not after the end of the handler. Once stop() was called, the shutdown
+     * timeout bounds this too.
      *
      * The pauses grow, and the worker goes on sending its own heartbeat. When the
      * API accepts that and itself still answers this one call with a 5xx after a
      * minute, the job is the problem: it is given up, so that the others do not
      * wait for its lease.
      *
-     * @param callable(): array<string, mixed> $send
+     * The attempts are made here and not by the client's retries, whose pauses do
+     * not know when the lease ends. Only when there is no time left from the
+     * start, as after the shutdown timeout, does the client retry a few times.
+     *
+     * @param callable(bool): array<string, mixed> $send Its argument: whether to send only once
      * @param array<string, mixed> $params What is sent: a `result` or an `error`
      */
     private function settle(ClaimedJob $job, callable $send, array $params): void
     {
         $startedAt = $this->settleClock();
-        $leaseEndsAt = $startedAt + $this->config->leaseDuration;
+        $leaseEndsAt = ($this->activeJobs[$job->id] ?? null)->leaseEndsAt ?? $startedAt + $this->config->leaseDuration;
+        // The last attempt starts a moment before the lease ends, also when the
+        // server asked for a longer wait: after that nothing can be saved.
+        $left = fn (): float => min(
+            $leaseEndsAt - self::SETTLE_LEASE_MARGIN_SECONDS,
+            ($this->shutdownDeadline() ?? INF) - self::SETTLE_RETRY_SECONDS,
+        ) - $this->settleClock();
+        $once = $left() > 0;
         $pause = self::SETTLE_RETRY_SECONDS;
         $apiWorks = false;
 
         while (true) {
             try {
-                $confirmed = $send()['success'] ?? null;
+                $confirmed = $send($once)['success'] ?? null;
                 if ($confirmed === true) {
                     return;
                 }
@@ -748,10 +783,9 @@ class SpooledWorker
                 throw $error;
             }
 
-            // The last attempt starts a moment before the lease ends, also when the
-            // server asked for a longer wait: after that nothing can be saved.
-            $left = min($leaseEndsAt, $this->shutdownDeadline() ?? INF) - $this->settleClock() - self::SETTLE_RETRY_SECONDS;
-            if ($left <= 0) {
+            $once = true;
+            $wait = $left();
+            if ($wait <= 0) {
                 throw $error;
             }
             if ($this->stopRequestedAt !== null) {
@@ -759,7 +793,7 @@ class SpooledWorker
             }
 
             $this->logger->warning("[SpooledWorker] Job {$job->id} is not acknowledged yet, trying again: {$error->getMessage()}");
-            $apiWorks = $this->waitOnline(min($left, max($pause, self::retryAfter($error) ?? 0.0)));
+            $apiWorks = $this->waitOnline(min($wait, max($pause, self::retryAfter($error) ?? 0.0)));
             $pause = min($pause * 2, self::SETTLE_MAX_RETRY_SECONDS);
         }
     }
@@ -886,7 +920,7 @@ class SpooledWorker
                 $params['leaseId'] = $job->leaseId;
             }
 
-            $this->settle($job, fn (): array => $this->client->jobs->fail($job->id, $params), $params);
+            $this->settle($job, fn (bool $once): array => $this->client->jobs->fail($job->id, $params, $once), $params);
 
             $this->failedJobs++;
             $this->emit(WorkerEvent::JOB_FAILED->value, [
@@ -937,9 +971,11 @@ class SpooledWorker
             throw new RuntimeException('Unable to block signals while starting lease renewal process.');
         }
 
+        $this->leaseEndStreams = $this->openLeaseEndStreams();
         $pid = pcntl_fork();
         if ($pid === -1) {
             pcntl_sigprocmask(SIG_SETMASK, $previousSignalMask);
+            $this->leaseEndStreams = null;
             $this->restoreLeaseLossHandler();
 
             throw new RuntimeException('Unable to start lease renewal process.');
@@ -960,6 +996,67 @@ class SpooledWorker
 
         pcntl_sigprocmask(SIG_SETMASK, $previousSignalMask);
         $this->leaseRenewalPid = $pid;
+        $this->leaseRenewalJob = $activeJob;
+    }
+
+    /**
+     * Null when the system gives none: the lease then counts from the claim.
+     *
+     * @return array{resource, resource}|null
+     */
+    private function openLeaseEndStreams(): ?array
+    {
+        $streams = @stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+        if ($streams === false) {
+            return null;
+        }
+        foreach ($streams as $stream) {
+            stream_set_blocking($stream, false);
+            stream_set_read_buffer($stream, 0);
+        }
+
+        return [$streams[0], $streams[1]];
+    }
+
+    /**
+     * In the renewal child: tell the parent until when the running job's lease
+     * runs. The parent reads only when the handler has ended, so the previous
+     * message is taken out again, or a long job would fill the stream.
+     */
+    private function reportLeaseEnd(float $leaseEndsAt): void
+    {
+        if ($this->leaseEndStreams === null) {
+            return;
+        }
+
+        [$reader, $writer] = $this->leaseEndStreams;
+        if (@fwrite($writer, pack('E', $leaseEndsAt)) !== self::LEASE_END_BYTES) {
+            return;
+        }
+        if ($this->leaseEndReported) {
+            @fread($reader, self::LEASE_END_BYTES);
+        }
+        $this->leaseEndReported = true;
+    }
+
+    /**
+     * In the parent, once the renewal child is gone: take over the last lease end
+     * it reported. A renewal whose answer it did not see does not count.
+     */
+    private function takeOverLeaseEnd(): void
+    {
+        if ($this->leaseEndStreams === null) {
+            return;
+        }
+
+        $messages = str_split((string) @stream_get_contents($this->leaseEndStreams[0]), self::LEASE_END_BYTES);
+        $this->leaseEndStreams = null;
+        foreach ($messages as $message) {
+            $value = strlen($message) === self::LEASE_END_BYTES ? unpack('E', $message) : false;
+            if ($value !== false && $this->leaseRenewalJob !== null) {
+                $this->leaseRenewalJob->leaseEndsAt = (float) $value[1];
+            }
+        }
     }
 
     private function assertLeaseRenewalSupport(): void
@@ -1023,7 +1120,7 @@ class SpooledWorker
         ClientOptions $baseOptions,
     ): void {
         $leaseDuration = $this->config->leaseDuration;
-        $renewEverySeconds = max(0.000001, $leaseDuration * $this->config->heartbeatFraction);
+        $renewEverySeconds = $this->renewEverySeconds();
         $heartbeatEverySeconds = $this->workerHeartbeatIntervalSeconds();
 
         $startedAt = microtime(true);
@@ -1053,7 +1150,10 @@ class SpooledWorker
 
             if (microtime(true) >= $nextRenewAt) {
                 $retryInSeconds = $this->renewLeases($leases, $parentPid, $baseOptions);
-                $nextRenewAt = microtime(true) + ($retryInSeconds ?? $renewEverySeconds);
+                // Counted from the lease, not from now: a slow answer took its share of it.
+                $nextRenewAt = $retryInSeconds !== null || $leases === []
+                    ? microtime(true) + ($retryInSeconds ?? $renewEverySeconds)
+                    : min(array_column($leases, 'deadline')) - $leaseDuration + $renewEverySeconds;
             }
 
             if (microtime(true) >= $nextWorkerHeartbeatAt) {
@@ -1096,6 +1196,8 @@ class SpooledWorker
                     $params['leaseId'] = $job->leaseId;
                 }
 
+                // The server counts from some moment between question and answer.
+                $sentAt = microtime(true);
                 $response = $renewalJobs->heartbeat($job->id, $params);
                 $this->exitIfOrphaned($parentPid);
                 $confirmed = $response['success'] ?? null;
@@ -1108,7 +1210,10 @@ class SpooledWorker
                     continue;
                 }
 
-                $leases[$id]['deadline'] = microtime(true) + $this->config->leaseDuration;
+                $leases[$id]['deadline'] = $sentAt + $this->config->leaseDuration;
+                if ($lease['current']) {
+                    $this->reportLeaseEnd($leases[$id]['deadline']);
+                }
             } catch (Throwable $e) {
                 if (!$e instanceof SpooledError || !$e->isTemporary(true)) {
                     $this->handleLostLease($leases, $id, $parentPid);
@@ -1218,6 +1323,21 @@ class SpooledWorker
         ]);
     }
 
+    /**
+     * Seconds between two renewals. Never so late that the request would fall into
+     * the safety margin, where none is sent any more: the lease would be given up
+     * without a single renewal.
+     */
+    private function renewEverySeconds(): float
+    {
+        $leaseDuration = $this->config->leaseDuration;
+
+        return max(0.000001, min(
+            $leaseDuration * min($this->config->heartbeatFraction, self::MAX_RENEWAL_FRACTION),
+            $leaseDuration - 2 * $this->renewalSafetyMarginSeconds(),
+        ));
+    }
+
     private function renewalSafetyMarginSeconds(): float
     {
         return min(
@@ -1285,6 +1405,8 @@ class SpooledWorker
             }
         }
 
+        $this->takeOverLeaseEnd();
+        $this->leaseRenewalJob = null;
         $this->reapRenewalChildren();
         $this->restoreLeaseLossHandler();
     }

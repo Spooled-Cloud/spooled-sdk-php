@@ -1,6 +1,6 @@
 # Workers Guide
 
-This guide documents `SpooledWorker` in Spooled PHP SDK 1.9.1.
+This guide documents `SpooledWorker` in Spooled PHP SDK 1.9.2.
 
 ## Runtime Requirements
 
@@ -47,12 +47,12 @@ $config = new WorkerConfig(
     concurrency: 5,           // advertised capacity only: handlers run one at a time
     pollInterval: 1000,       // milliseconds
     leaseDuration: 60,        // seconds, 5 to 3600
-    heartbeatFraction: 0.5,   // renew after 50% of the lease; must be > 0 and < 1
+    heartbeatFraction: 0.5,   // renew after 50% of the lease; > 0 and < 1, above 0.9 counts as 0.9
     shutdownTimeout: 30000,   // milliseconds the running handler may take after stop()
     heartbeatInterval: 15000, // worker heartbeat, milliseconds (also sent while a handler runs)
     hostname: gethostname() ?: 'php-worker',
     workerType: 'php',
-    // version defaults to Spooled\Version::VERSION (1.9.1)
+    // version defaults to Spooled\Version::VERSION (1.9.2)
     metadata: ['environment' => 'production'],
     workerId: getenv('SPOOLED_WORKER_ID') ?: null, // null: server-generated (see Worker Identity)
 );
@@ -77,7 +77,7 @@ To pin one, keep it stable across restarts and different for every process that 
 For every claimed job, the worker:
 
 1. Starts an isolated renewal child before invoking the handler. The child runs in its own process group, so a SIGTERM/SIGINT sent to the worker's whole group (Supervisor `stopasgroup`, Ctrl-C) does not stop renewal while the job drains.
-2. Renews after `leaseDuration * heartbeatFraction` using a fresh post-fork HTTP transport with retries disabled and a timeout bounded by the remaining lease. If a claim ever returns more than one job, the jobs waiting behind the running one are renewed too.
+2. Renews after `leaseDuration * heartbeatFraction` using a fresh post-fork HTTP transport with retries disabled and a timeout bounded by the remaining lease. A `heartbeatFraction` above 0.9 counts as 0.9, and the renewal starts at least two seconds before the lease ends (a fifth of the lease when that is under 10 seconds). If a claim ever returns more than one job, the jobs waiting behind the running one are renewed too.
 3. Sends the worker heartbeat every `heartbeatInterval` from the same child. The scheduler marks a worker offline after two minutes without one and releases its jobs, so a long handler would otherwise get a healthy, busy worker declared dead. A heartbeat that cannot be sent never disturbs the job.
 4. Includes the immutable `leaseId` from the claim on heartbeat, completion, and failure requests. The API requires it on all three (422 without it); call `jobs->complete()`/`fail()`/`heartbeat()` yourself only with the `leaseId` of the claimed job.
 5. Stops and reaps the renewal child before settling the job, preventing renewal from racing completion/failure or touching a replacement lease.
@@ -89,9 +89,9 @@ A stale fencing token is rejected by the server (`409 LEASE_EXPIRED`), so a work
 
 ### Acknowledging Through an Outage
 
-When the API cannot be reached as a job ends (a restart, a deploy, a dropped connection), the worker keeps sending `complete` or `fail` until the API answers, for at most one `leaseDuration`; after that the lease is over and the job belongs to the server again. After `stop()`, `shutdownTimeout` bounds this too. Pick a `leaseDuration` longer than the outages you want to survive.
+When the API cannot be reached as a job ends (a restart, a deploy, a dropped connection), the worker keeps sending `complete` or `fail` until the API answers, for as long as the lease runs; after that the job belongs to the server again. The lease ends one `leaseDuration` after the claim or the last renewal, not after the end of the handler: with the default `heartbeatFraction` of 0.5, between a half and one `leaseDuration` is left when the handler ends. The last attempt comes half a second before the end. After `stop()`, `shutdownTimeout` bounds this too. Pick a `leaseDuration` of at least twice the outages you want to survive.
 
-The pauses between two rounds grow from 1 to 30 seconds, and the worker goes on sending its own heartbeat. If the API accepts that heartbeat and itself still answers the acknowledgement of this one job with a 5xx after a minute, the worker emits `error` and goes on with the next job; the job runs again when its lease ends.
+The pauses between two attempts grow from 1 to 30 seconds (the client's `RetryConfig` does not apply here), and the worker goes on sending its own heartbeat. If the API accepts that heartbeat and itself still answers the acknowledgement of this one job with a 5xx after a minute, the worker emits `error` and goes on with the next job; the job runs again when its lease ends.
 
 If the API had recorded the call and only its answer was lost, the job counts as completed (or failed) as usual. `error` is emitted only when the API refused the call or never answered in time.
 

@@ -163,6 +163,20 @@ class HttpClient
     }
 
     /**
+     * An idempotent POST that is sent once, for a caller that repeats it itself
+     * and has to know when each attempt leaves.
+     *
+     * @internal
+     *
+     * @param array<string, mixed> $body
+     * @return array<string, mixed>
+     */
+    public function postOnce(string $path, array $body): array
+    {
+        return $this->request('POST', $path, $body, forceRetry: true, once: true);
+    }
+
+    /**
      * Make a PUT request.
      *
      * @param array<string, mixed>|null $body
@@ -372,6 +386,7 @@ class HttpClient
         bool $skipApiPrefix = false,
         bool $forceRetry = false,
         ?float $timeout = null,
+        bool $once = false,
     ): array {
         $url = $this->buildUrl($path, $skipApiPrefix);
         $allHeaders = $this->buildHeaders($headers);
@@ -405,7 +420,7 @@ class HttpClient
 
         $leaseCall = $method === 'POST' && preg_match(self::LEASE_CALLS, ltrim($path, '/')) === 1;
         $this->answerLost = false;
-        $send = fn (): array => $this->retryHandler->execute(function () use ($method, $url, $options): array {
+        $attempt = function () use ($method, $url, $options): array {
             try {
                 [$status, $responseBody] = $this->exchange($method, $url, $options);
 
@@ -415,7 +430,10 @@ class HttpClient
 
                 throw $e;
             }
-        }, $method, $forceRetry, $leaseCall);
+        };
+        $send = $once
+            ? $attempt
+            : fn (): array => $this->retryHandler->execute($attempt, $method, $forceRetry, $leaseCall);
 
         return $leaseCall ? $send() : $this->circuitBreaker->execute($send);
     }

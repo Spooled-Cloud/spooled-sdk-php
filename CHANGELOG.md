@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.9.2] - 2026-12-25
+### Fixed
+
+- A worker that waits for the API to acknowledge a finished job now knows when the lease really
+  ends: one lease length after the claim or the last renewal. It counted from the end of the
+  handler, and the pauses between the client's own retries could jump over that end, so the last
+  attempt came too late and the job ran a second time although the API was back before.
+- A `heartbeatFraction` close to 1 no longer costs the lease. It is still accepted, but anything
+  above 0.9 counts as 0.9, and the renewal starts at least two seconds before the lease ends (a
+  fifth of a lease under 10 seconds). It was planned so late that it was never sent: every handler
+  longer than that was stopped with "Lease lost", and the job ran again.
+
 ## [1.9.1] - 2026-12-24
 ### Fixed
 

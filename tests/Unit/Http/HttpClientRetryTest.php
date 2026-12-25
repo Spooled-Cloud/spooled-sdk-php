@@ -15,6 +15,7 @@ use Spooled\Config\CircuitBreakerConfig;
 use Spooled\Config\RetryConfig;
 use Spooled\Errors\NetworkError;
 use Spooled\Errors\RateLimitError;
+use Spooled\Errors\ServerError;
 use Spooled\Errors\TimeoutError;
 use Spooled\Http\HttpClient;
 use Spooled\Resources\JobsResource;
@@ -306,5 +307,22 @@ final class HttpClientRetryTest extends TestCase
 
         $this->assertSame('{}', (string) $this->history[0]['request']->getBody());
         $this->assertStringContainsString('"price":10.0', (string) $this->history[1]['request']->getBody());
+    }
+
+    #[Test]
+    public function an_acknowledgement_for_a_caller_that_repeats_it_is_sent_once(): void
+    {
+        foreach (['complete', 'fail'] as $verb) {
+            $history = [];
+            $jobs = new JobsResource(HttpClientFactory::create([new Response(503), new Response(200, [], '{"success": true}')], $history));
+
+            try {
+                $jobs->{$verb}('job_1', ['workerId' => 'w1', 'leaseId' => 'l1', 'error' => 'text'], once: true);
+                $this->fail('The 503 is for the caller.');
+            } catch (ServerError) {
+                $this->assertCount(1, $history);
+            }
+            $this->assertTrue($jobs->{$verb}('job_1', ['workerId' => 'w1', 'leaseId' => 'l1', 'error' => 'text'], once: true)['success']);
+        }
     }
 }
